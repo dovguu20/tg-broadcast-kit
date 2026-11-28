@@ -115,6 +115,7 @@ if [ "${1:-}" = "--status" ]; then
     if printf '%s\n' "$cron_now" | grep -q '# tg-join-temp'; then emit join_cron yes; else emit join_cron no; fi
     emit broadcast_cron "$(printf '%s\n' "$cron_now" | grep -c '# tg-broadcast-kit' || true)"
   fi
+  if [ -f "$DIR/paused" ]; then emit paused yes; else emit paused no; fi   # власник написав «пауза»
   exit 0
 fi
 

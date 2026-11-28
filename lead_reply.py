@@ -39,6 +39,42 @@ async def handle(cl, seen: dict, save=lambda: None) -> list:
     return new
 
 
+COMMANDS = {"статус": "status", "status": "status", "стат": "status", "cnfnec": "status",
+            "пауза": "pause", "pause": "pause", "стоп": "pause", "stop": "pause",
+            "продовжити": "resume", "продолжить": "resume", "resume": "resume", "поновити": "resume"}
+
+
+async def owner_commands(cl) -> int:
+    """Непрочитані команди власника в особистих акаунту: статус / пауза / продовжити. Повертає, скільки виконано."""
+    done = 0
+    async for dl in cl.iter_dialogs(limit=40):
+        e = dl.entity
+        if not isinstance(e, User) or e.id != k.OWNER or not dl.unread_count:
+            continue
+        # лише непрочитані: після команди акаунт міг сам написати власнику (🚀, тривога) — вони не мають її витіснити
+        msgs = await cl.get_messages(e, limit=10, min_id=dl.dialog.read_inbox_max_id)
+        for m in reversed(msgs):   # від старішого до новішого: «пауза», потім «статус» — статус уже з паузою
+            if m.out:
+                continue
+            cmd = COMMANDS.get("".join(ch for ch in (m.message or "").lower() if ch.isalpha()))
+            if not cmd or DRY:
+                continue
+            if cmd == "pause":
+                open(k.PAUSE, "w").write(time.strftime("%Y-%m-%d %H:%M"))
+                reply = f"⏸ {k.label()}: розсилку поставлено на паузу. Увімкнути — напиши «продовжити»."
+            elif cmd == "resume":
+                if os.path.exists(k.PAUSE):
+                    os.remove(k.PAUSE)
+                reply = f"▶️ {k.label()}: розсилка знову працює, наступна — {k.next_post()}."
+            else:
+                reply = k.status_text()
+            await cl.send_message(e, reply)
+            done += 1
+        if not DRY:
+            await cl.send_read_acknowledge(e)
+    return done
+
+
 async def main():
     if k.broadcast_running():
         print("іде прогін розсилки — пропускаю цей раз")
@@ -57,6 +93,13 @@ async def main():
         if k.OWNER and me.id == k.OWNER:
             print("OWNER_ID = id цього акаунта: сповіщення падали б у «Збережені» і йшли б у групи. Виправ .env.")
             return
+        if k.OWNER and not SEED:
+            try:
+                n = await owner_commands(cl)
+                if n:
+                    print(f"виконано команд власника: {n}")
+            except Exception as err:   # команда не має зупиняти сповіщення про лідів
+                print(f"команди власника: {type(err).__name__}: {err}")
         try:
             new = await handle(cl, seen, save=lambda: k.save_json(STATE, seen))
         finally:

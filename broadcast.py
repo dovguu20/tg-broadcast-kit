@@ -181,6 +181,10 @@ async def record_premium_status(client, me, premium: bool) -> None:
 async def main() -> None:
     targets = [t.strip() for t in TARGET_GROUPS.split(",") if t.strip()]
     log.info("=== СТАРТ розсилки | груп у списку: %d ===", len(targets))
+    if os.path.exists(os.path.join(BASE_DIR, "paused")):
+        # ФІНІШ — щоб сторож не бив тривогу «розсилка стоїть», поки власник сам поставив паузу
+        log.info("=== ФІНІШ | пропущено: пауза (власник написав «пауза») ===")
+        return
 
     # receive_updates=False: розсилці апдейти не потрібні, а їх обробка — єдине, що
     # рвало з'єднання посеред прогону (06–08.11: відповідь @SpamBot іншій сесії

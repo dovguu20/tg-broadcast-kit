@@ -503,9 +503,9 @@ def test_owner_messages() -> None:
         for d, want in (("/root/broadcast", "приблизно через 10 хв"), ("/root/broadcast-2", "приблизно через 50 хв"),
                         ("/root/broadcast-3", "приблизно через 1 год 30 хв")):
             common.BASE_DIR = d
-            assert wizard_check.next_post(cron, at) == want, (d, wizard_check.next_post(cron, at))
+            assert common.next_post(cron, at) == want, (d, common.next_post(cron, at))
         common.BASE_DIR = "/root/broadcast-4"
-        assert wizard_check.next_post(cron, at) == "протягом 2 годин", "нема рядка — загальна фраза"
+        assert common.next_post(cron, at) == "протягом 2 годин", "нема рядка — загальна фраза"
         common.BASE_DIR = "/root/broadcast-2"
     finally:
         common.BASE_DIR, common.BRAND = saved
@@ -630,7 +630,7 @@ def test_login_flow() -> None:
     try:
         with tempfile.TemporaryDirectory() as d:
             write_env(Path(d))
-            answers[:] = ["380501234567", "11111", "22222", "bad", "good"]
+            answers[:] = ["код", "380501234567", "11111", "22222", "bad", "good"]
             with contextlib.redirect_stdout(io.StringIO()):
                 rc = asyncio.run(login_phone.run(mode="login", base=Path(d)))
             c = made[-1]
@@ -641,16 +641,91 @@ def test_login_flow() -> None:
                                                              email_pattern="a***@b", length=6)
             async def fake_qr(client): return True
             login_phone.qr_login = fake_qr
-            answers[:] = ["+380501234567"]
+            answers[:] = ["код", "+380501234567"]
             with contextlib.redirect_stdout(io.StringIO()):
                 rc = asyncio.run(login_phone.run(mode="login", base=Path(d)))
             check("доставка, яку майстер не вміє, — одразу QR, а не вихід", rc == 0 and made[-1].codes == [])
+            answers[:] = [""]
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = asyncio.run(login_phone.run(mode="login", base=Path(d)))
+            check("Enter на першому питанні — QR без номера і коду", rc == 0 and made[-1].phone is None)
     finally:
         login_phone.TelegramClient, login_phone.hidden, login_phone.visible, login_phone.qr_login = real
 
 
+def test_owner_tools() -> None:
+    """Ідеї 1–2 (сирий/151): «старт» дає id власника; «статус/пауза/продовжити» з особистих."""
+    import common
+    import lead_reply
+    import wizard_check
+    from datetime import datetime, timezone
+    from telethon.tl.types import User
+
+    def user(uid, name, bot=False, is_self=False, username=None):
+        return User(id=uid, first_name=name, bot=bot, is_self=is_self, username=username)
+
+    class Msg:
+        def __init__(self, text, out=False): self.message, self.out, self.date = text, out, datetime.now(timezone.utc)
+
+    class Dialog:
+        def __init__(self, entity, msg, unread=0):
+            self.entity, self.message, self.unread_count = entity, msg, unread
+            self.dialog = type("D", (), {"read_inbox_max_id": 0})()
+
+    class Client:
+        def __init__(self, dialogs, history=None): self.dialogs, self.history, self.sent, self.read = dialogs, history or [], [], 0
+        async def get_me(self): return user(1, "acc", is_self=True)
+        async def iter_dialogs_gen(self):
+            for d in self.dialogs: yield d
+        def iter_dialogs(self, limit=None): return self.iter_dialogs_gen()
+        async def get_messages(self, e, limit=None, min_id=0): return list(reversed(self.history))[:limit]
+        async def send_message(self, e, text): self.sent.append(text)
+        async def send_read_acknowledge(self, e): self.read += 1
+        async def connect(self): pass
+        async def disconnect(self): pass
+
+    real = (common.client, common.cleanup, common.OWNER, common.BASE_DIR, common.PAUSE)
+    try:
+        cl = Client([Dialog(user(5, "Лід"), Msg("привіт")), Dialog(user(7, "Bot", bot=True), Msg("старт")),
+                     Dialog(user(9, "Макс", username="max"), Msg(" Старт! "))])
+        common.client, common.cleanup = (lambda tag: (cl, None)), (lambda cp: None)
+        import contextlib, io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = asyncio.run(wizard_check.main("find_owner"))
+        check("«старт» від особистого — id і ім'я, боти й ліди ні", rc == 0 and buf.getvalue().strip() == "9\tМакс (@max)")
+        cl.dialogs = [Dialog(user(5, "Лід"), Msg("привіт"))]
+        with contextlib.redirect_stdout(io.StringIO()):
+            check("нема «старт» — 1", asyncio.run(wizard_check.main("find_owner")) == 1)
+
+        with tempfile.TemporaryDirectory() as d:
+            common.BASE_DIR, common.PAUSE, common.OWNER = d, os.path.join(d, "paused"), 9
+            lead_reply.DRY = False
+            Path(d, "cron.log").write_text("2026-11-28 14:00:01 INFO === ФІНІШ | варіант: A | надіслано: 76 | помилок: 5 | усього: 81 | у вікні: 0 ===\n", encoding="utf-8")
+            owner = user(9, "Макс")
+            cl = Client([Dialog(owner, Msg("пауза"), unread=2)], history=[Msg("пауза"), Msg("статус")])
+            asyncio.run(lead_reply.owner_commands(cl))
+            check("«пауза» ставить паузу", os.path.exists(common.PAUSE) and "паузу" in cl.sent[0])
+            check("«статус» після паузи — з паузою й останньою розсилкою",
+                  "на паузі" in cl.sent[1] and "76 з 81" in cl.sent[1] and cl.read == 1)
+            os.remove(common.PAUSE)
+            cl = Client([Dialog(owner, Msg("пауза"), unread=1)], history=[Msg("пауза"), Msg("🚀 пішла", out=True), Msg("⚠️", out=True)])
+            asyncio.run(lead_reply.owner_commands(cl))
+            check("команду після неї не витісняють наші ж повідомлення (🚀, тривоги)", os.path.exists(common.PAUSE))
+            cl = Client([Dialog(owner, Msg("продовжити"), unread=1), Dialog(user(5, "Лід"), Msg("статус"), unread=1)],
+                        history=[Msg("продовжити")])
+            asyncio.run(lead_reply.owner_commands(cl))
+            check("«продовжити» знімає паузу; ліду не відповідаємо", not os.path.exists(common.PAUSE) and len(cl.sent) == 1)
+            cl = Client([Dialog(owner, Msg("старт"), unread=1)], history=[Msg("старт")])
+            asyncio.run(lead_reply.owner_commands(cl))
+            check("«старт» з кроку 4 — не команда", cl.sent == [])
+    finally:
+        common.client, common.cleanup, common.OWNER, common.BASE_DIR, common.PAUSE = real
+
+
 def main() -> None:
     test_decisions()
+    test_owner_tools()
     test_login_flow()
     test_qr_login()
     test_join_pause()

@@ -1,36 +1,20 @@
-"""Перевірки для майстра setup.sh. Режими: saved | owner | joining | running | done.
+"""Перевірки для майстра setup.sh. Режими: saved | owner | find_owner | spam | joining | running | done.
+find_owner: 0 і «id\tім'я» — хто щойно написав «старт», 1 — ще ніхто. spam: 0 чисто, 1 обмеження, 4 не відповів.
 owner: 0 = власник уже писав акаунту, 1 = ще ні, 2 = OWNER_ID це сам акаунт розсилки.
 joining / running / done — повідомлення учню в особисті (заодно перевірка, що сповіщення доходять)."""
 import os
 import sys
 import time
 import asyncio
-import subprocess
-from datetime import datetime, timedelta
+from telethon.tl.types import User
 import common as k
-
-
-def next_post(cron: str | None = None, now: datetime | None = None) -> str:
-    """Скільки до першого прогону розсилки цієї папки — за її рядком у crontab (install.sh --cron)."""
-    try:
-        if cron is None:
-            cron = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=10).stdout
-        line = next(l for l in cron.splitlines() if f"{k.BASE_DIR}/" in l and "broadcast.py" in l)
-        minute, hour = line.split()[:2]
-        even = int(hour.split("-")[0]) % 2 if hour[0].isdigit() else 0   # «0 */2» або «40 1-23/2»
-        now = (now or datetime.now()).replace(second=0, microsecond=0)
-        for add in range(3, 125):   # слот за 1–2 хв може зайняти сам join_step (session.lock) — не обіцяємо його
-            t = now + timedelta(minutes=add)
-            if t.minute == int(minute) and t.hour % 2 == even:
-                h, m = divmod(add, 60)
-                return f"приблизно через {h} год {m} хв" if h else f"приблизно через {m} хв"
-    except Exception:
-        pass
-    return "протягом 2 годин"
 
 
 # Вступ: 81 група партіями по 20 щогодини (join_step.sh), між вступами 60–100 с —
 # список проходить за 3,5–4 години. Розсилка вмикається лише після нього.
+START_WORDS = ("старт", "start", "cnfhn")   # cnfhn — «старт» в англійській розкладці
+
+
 def joining() -> str:
     """Повторний запуск майстра бачить і паузу від Telegram, і вже пройдений список (join_step.sh)."""
     head = f"🟢 {k.label()} підключено, сповіщення доходять. "
@@ -51,8 +35,10 @@ def joining() -> str:
 
 MESSAGES = {
     "joining": joining,
-    "running": lambda: f"✅ Перевірка пройдена: {k.label()} підключено, розсилка працює за розкладом, кожні 2 години.",
-    "done": lambda: f"✅ {k.label()} вступив у групи, розсилка увімкнена. Перша розсилка — {next_post()}, далі кожні 2 години.",
+    "running": lambda: f"✅ Перевірка пройдена: {k.label()} підключено, " + (
+        "розсилка на паузі ⏸ — увімкнути: напиши акаунту «продовжити»." if os.path.exists(k.PAUSE)
+        else "розсилка працює за розкладом, кожні 2 години."),
+    "done": lambda: f"✅ {k.label()} вступив у групи, розсилка увімкнена. Перша розсилка — {k.next_post()}, далі кожні 2 години.",
 }
 
 
@@ -77,6 +63,25 @@ async def main(mode: str) -> int:
                 return 0
             except ValueError:
                 return 1
+        if mode == "find_owner":
+            # Хто щойно написав акаунту «старт» — це і є власник (замість @userinfobot).
+            me = await cl.get_me()
+            since = time.time() - 3 * 3600
+            async for d in cl.iter_dialogs(limit=40):
+                e, m = d.entity, d.message
+                if not isinstance(e, User) or e.bot or e.is_self or e.id == me.id or not m or m.out:
+                    continue
+                if m.date.timestamp() < since:
+                    continue
+                if "".join(ch for ch in (m.message or "").lower() if ch.isalpha()) in START_WORDS:
+                    name = " ".join(x for x in (e.first_name, e.last_name) if x) or "без імені"
+                    print(f"{e.id}\t{name}" + (f" (@{e.username})" if e.username else ""))
+                    return 0
+            return 1
+        if mode == "spam":
+            reply = await k.spam_reply(cl)
+            print(reply[:400])
+            return 4 if not reply else 0 if k.spam_clean(reply) else 1
         if mode in MESSAGES:
             await k.alert(cl, MESSAGES[mode]())
             return 0

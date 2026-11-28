@@ -14,6 +14,7 @@ SELF=$(readlink -f "$0")
 DIR=/root/broadcast
 NEW=
 
+YES_RX='^(так|Так|ТАК|да|Да|ДА|y|Y|yes|Yes|YES|т|Т|д|Д|1|nfr|lf|ок|Ок|ОК|ok|Ok|OK|\+)$'   # літерали, не [..]: у C-локалі сервера кирилиця в дужках ламається
 say() { printf '\n\033[1m%s\033[0m\n' "$*"; }
 ok()  { printf '  ✓ %s\n' "$*"; }
 # ask ЗМІННА РЕГЕКСП — питає, доки відповідь не підійде
@@ -203,25 +204,21 @@ if [ -n "$NEW" ] && ! filled OWNER_ID; then
   OWNER=$(grep -E '^OWNER_ID=[0-9]{5,15}$' "${ACCOUNTS[0]}/.env" | head -1 | cut -d= -f2- || true)
   [ -n "$OWNER" ] && setenv OWNER_ID "$OWNER"
 fi
-if filled TELEGRAM_API_ID && filled TELEGRAM_API_HASH && filled OWNER_ID; then
+if filled TELEGRAM_API_ID && filled TELEGRAM_API_HASH; then
   ok "ключі вже записані раніше"
 else
-  if ! filled TELEGRAM_API_ID || ! filled TELEGRAM_API_HASH; then
-    [ -n "$NEW" ] && echo "  Це НОВИЙ акаунт: ключі беруться на my.telegram.org з номера саме цього акаунта."
-    ask_keys
-  fi
-  filled OWNER_ID || ask_owner
+  [ -n "$NEW" ] && echo "  Це НОВИЙ акаунт: ключі беруться на my.telegram.org з номера саме цього акаунта."
+  ask_keys
   ok "ключі записано"
-fi
+fi   # особистий id майстер візьме сам на кроці 4 — з того, хто напише «старт»
 
 say "Крок 3/6. Вхід в акаунт розсилки"
 if venv/bin/python check_account.py 2>/dev/null | grep -q "authorized=true"; then
   ok "вхід уже виконано"
 else
-  echo "  Зараз попросить: номер акаунта розсилки (+380...), потім код, потім хмарний пароль"
-  echo "  (рос.: облачный пароль). Код приходить у Telegram на ТЕЛЕФОНІ з акаунтом розсилки —"
-  echo "  тримай його під рукою. Код і пароль при вводі не видно — це нормально."
-  echo "  Код не приходить — замість коду напиши qr: увійдеш QR-кодом з телефона, без коду."
+  echo "  Найпростіше — QR-кодом: телефон з акаунтом розсилки наводиш на код у цьому вікні."
+  echo "  Запасний шлях — номер і код з Telegram (напиши «код»). Потім хмарний пароль"
+  echo "  (рос.: облачный пароль). Пароль при вводі не видно — це нормально."
   # Підказки й запити login_phone.py пише прямо в термінал; stdout (технічний журнал) — у файл для розбору помилки.
   until venv/bin/python login_phone.py --login </dev/tty >/tmp/broadcast-login.log 2>&1 \
         && venv/bin/python check_account.py 2>/dev/null | grep -q "authorized=true"; do
@@ -284,8 +281,56 @@ if ! grep -q "premium=True" <<<"$ACCT"; then
   echo "  Увімкни Premium і запусти майстер ще раз:  bash setup.sh"; exit 1
 fi
 ok "Telegram Premium є"
+echo "  Перевіряю акаунт у @SpamBot (до 30 секунд)..."
+rc=0; out=$(venv/bin/python wizard_check.py spam 2>/dev/null) || rc=$?
+if [ $rc = 0 ]; then ok "@SpamBot: обмежень на акаунті нема"
+elif [ $rc = 1 ]; then
+  say "⚠️ Telegram обмежив цей акаунт (відповідь @SpamBot):"
+  echo "$out" | head -6 | sed 's/^/    /'
+  echo "  З обмеженням акаунт майже не може писати в групи: вступ і розсилка підуть погано."
+  echo "  Що робити: в акаунті розсилки відкрий @SpamBot і натисни «This is a mistake» («Это ошибка»),"
+  echo "  коротко напиши, що це помилка. Зазвичай знімають за кілька днів."
+  while :; do
+    read -r -p "  Enter — продовжити все одно;  «потім» — зупинитись і повернутись пізніше: " a </dev/tty; a=${a//[[:space:]]/}
+    [ -z "$a" ] && break
+    if [[ $a =~ ^(потім|Потім|потом|Потом|пізніше|позже|later)$ ]]; then
+      echo "  Добре. Коли @SpamBot зніме обмеження — встав ту саму команду, майстер продовжить."; exit 0
+    fi
+  done
+else echo "  (@SpamBot зараз не відповів — перевірю сам уночі й напишу тобі, якщо буде обмеження)"; fi
 
 say "Крок 4/6. Зв'язок з тобою"
+relogin() {   # увійшли в особистий акаунт замість акаунта розсилки — вийти й увійти заново
+  venv/bin/python login_phone.py --logout >/dev/null 2>&1 || true
+  setenv BRAND ""   # ім'я особистого акаунта не має лишитись у сповіщеннях
+  echo "  Вийшов. Запускаю вхід заново."
+  exec 8>&- 7>&-; NEXT=1 exec bash "$SELF"
+}
+if ! filled OWNER_ID; then
+  echo "  У Telegram (не в цьому вікні!) зі свого ОСОБИСТОГО акаунта напиши акаунту розсилки"
+  echo "  $USERNAME слово «старт»: https://t.me/${USERNAME#@}"
+  echo "  Так майстер дізнається, куди слати тобі сповіщення."
+  while ! filled OWNER_ID; do
+    pause "Коли написав — натисни Enter..."
+    rc=0; out=$(venv/bin/python wizard_check.py find_owner 2>/dev/null) || rc=$?   # stderr (попередження Telethon) не в id
+    id=${out%%$'\t'*}
+    [ $rc = 0 ] && ! [[ $id =~ ^[0-9]{5,15}$ ]] && rc=3
+    if [ $rc = 0 ]; then
+      who=${out#*$'\t'}
+      read -r -p "  Це ти: $who? (так/ні) " yn </dev/tty; yn=${yn//[[:space:]]/}
+      if [[ $yn =~ $YES_RX ]]; then setenv OWNER_ID "$id"; ok "сповіщення йтимуть тобі: $who"
+      else echo "  Тоді напиши «старт» саме зі СВОГО особистого акаунта і натисни Enter."; fi
+    elif [ $rc = 3 ]; then echo "  Немає зв'язку з Telegram — спробуємо ще раз."
+    else
+      echo "  Не бачу «старт». Напиши в Telegram (не сюди) акаунту $USERNAME — зі свого особистого акаунта."
+      if ! in_cron "$DIR"; then
+        echo "  Якщо $USERNAME — це твій ОСОБИСТИЙ акаунт (на кроці входу зайшов не туди) — напиши «вийти»."
+        read -r -p "  Enter — перевірити ще раз;  «вийти» — увійти в інший акаунт: " a </dev/tty; a=${a//[[:space:]]/}
+        [[ $a =~ ^(вийти|Вийти|выйти|Выйти|logout)$ ]] && relogin
+      fi
+    fi
+  done
+fi
 rc=0; venv/bin/python wizard_check.py owner >/dev/null 2>&1 || rc=$?   # повторний запуск: уже писав — не просимо знову
 [ $rc = 0 ] || {
   echo "  У Telegram (не в цьому вікні!) зі свого ОСОБИСТОГО акаунта напиши акаунту розсилки"
@@ -302,20 +347,16 @@ while [ $rc != 0 ]; do
       echo "  Якщо на кроці входу ти увійшов у СВІЙ ОСОБИСТИЙ акаунт замість акаунта розсилки —"
       echo "  напиши «вийти»: майстер вийде з нього, і ти увійдеш в акаунт розсилки заново."
     fi
-    echo "  Якщо ти ввів id акаунта розсилки — напиши «id» і введи свій особистий id від @userinfobot."
+    echo "  Якщо в майстрі записано id акаунта розсилки — напиши «id» і введи свій особистий id"
+    echo "  (число: напиши будь-що боту @userinfobot зі свого особистого акаунта)."
     read -r -p "  > " a </dev/tty; a=${a//[[:space:]]/}
-    if ! in_cron "$DIR" && [[ $a =~ ^(вийти|Вийти|выйти|Выйти|logout)$ ]]; then
-      venv/bin/python login_phone.py --logout >/dev/null 2>&1 || true
-      setenv BRAND ""   # ім'я особистого акаунта не має лишитись у сповіщеннях
-      echo "  Вийшов. Запускаю вхід заново."
-      exec 8>&- 7>&-; NEXT=1 exec bash "$SELF"
-    fi
+    if ! in_cron "$DIR" && [[ $a =~ ^(вийти|Вийти|выйти|Выйти|logout)$ ]]; then relogin; fi
     [[ $a =~ ^(id|Id|ID|ід|Ід|ид|Ид|шв)$ ]] && ask_owner
     rc=1; continue
   fi
   echo "  Ще не бачу повідомлення від тебе. Перевір, що пишеш у Telegram саме $USERNAME"
-  echo "  і саме зі свого особистого акаунта, а твій id від @userinfobot записаний правильно."
-  read -r -p "  Enter — перевірити ще раз;  напиши 'id' — ввести свій id заново: " a </dev/tty
+  echo "  і саме зі свого особистого акаунта (того самого, що й для першого акаунта розсилки)."
+  read -r -p "  Enter — перевірити ще раз;  «id» — ввести свій особистий id вручну (число від @userinfobot): " a </dev/tty
   a=${a//[[:space:]]/}
   [[ $a =~ ^(id|Id|ID|ід|Ід|ид|Ид|шв)$ ]] && ask_owner
   rc=1
@@ -329,7 +370,7 @@ while :; do
   if [ $rc = 0 ]; then
     echo "  Ось що розсилка надсилатиме (два найновіші повідомлення в $SAVED):"; echo "$out"
     read -r -p "  Це твої оголошення? (так/ні) " yn </dev/tty; yn=${yn//[[:space:]]/}
-    [[ $yn =~ ^(так|Так|ТАК|да|Да|ДА|y|Y|yes|Yes|YES|т|Т|д|Д|1|nfr|lf|ок|Ок|ОК|ok|Ok|OK|\+)$ ]] && break
+    [[ $yn =~ $YES_RX ]] && break
     echo "  Тоді надішли собі в $SAVED правильні тексти: спочатку B, потім A."
   elif [ $rc = 3 ]; then echo "  Немає зв'язку з Telegram — спробуємо ще раз."
   elif [ $first = 1 ]; then

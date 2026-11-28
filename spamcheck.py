@@ -4,9 +4,6 @@ import os, time, asyncio
 import common as k
 
 STATE = os.path.join(k.BASE_DIR, "spamcheck_state.txt")
-# @SpamBot відповідає мовою акаунта — маркери «все чисто» для всіх мов, що бачили.
-OK_MARKS = ("no limits are currently applied", "free as a bird",
-            "свободен от каких-либо ограничений", "вільний від будь-яких обмежень")
 
 
 async def main():
@@ -22,18 +19,11 @@ async def main():
     try:
         me = await cl.get_me()
         who = getattr(me, "username", None) or me.first_name
-        sent = await cl.send_message("SpamBot", "/start")
-        reply = ""
-        for _ in range(6):  # чекаємо відповідь саме на цей /start, а не стару
-            await asyncio.sleep(5)
-            msgs = await cl.get_messages("SpamBot", limit=3, min_id=sent.id)
-            reply = next((m.message for m in msgs if m.message and not m.out), "").strip()
-            if reply:
-                break
+        reply = await k.spam_reply(cl)   # чекаємо відповідь саме на цей /start, а не стару
         if not reply:
             print(f"{who}: @SpamBot не відповів — перевірку пропускаю (це не обмеження)")
             return
-        clean = any(m in reply.lower() for m in OK_MARKS)
+        clean = k.spam_clean(reply)
         print(f"{who}: {'чисто' if clean else 'ОБМЕЖЕННЯ'} | {reply[:120]}")
         if clean:
             return

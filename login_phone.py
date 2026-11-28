@@ -187,7 +187,8 @@ async def hidden(prompt):
         raise LoginInputError()
 
 
-QR_WORDS = ("qr", "кр", "йк")   # «qr» і він же, набраний у кириличній розкладці
+QR_WORDS = ("qr", "кр", "йк")
+CODE_WORDS = ("код", "code", "kod", "rjl", "к", "k")   # rjl — «код» в англійській розкладці   # «qr» і він же, набраний у кириличній розкладці
 
 
 _TTY = None
@@ -467,7 +468,20 @@ async def run(mode="check", resend=False, base=BASE):
                 return 0 if me else 2
             # --login: інтерактивний шлях майстра. Секрети тільки через getpass.
             if not authorized and mode == "login":
-                phone = re.sub(r"[\s()-]", "", await visible(
+                # QR — основний шлях: коди в сторонні програми Telegram часто не доставляє (з кінця 2025)
+                phone_typed = ""
+                how = (await visible("Як увійти? Enter — QR-кодом з телефона (швидше);  «код» — номером і кодом: ")).strip().lower()
+                if re.fullmatch(r"\+?[0-9][0-9\s()-]{6,}", how):   # одразу ввели номер — значить, вхід кодом
+                    phone_typed = how
+                elif how not in CODE_WORDS:
+                    if not await qr_login(client):
+                        record(base, session, "qr_timeout")
+                        return 2
+                    me = await client.get_me()
+                    record(base, session, "authorized" if me else "login_not_confirmed",
+                           premium=bool(me and me.premium))
+                    return 0 if me else 2
+                phone = re.sub(r"[\s()-]", "", phone_typed or await visible(
                     "Номер акаунта розсилки з кодом країни, напр. +380501234567: "))
                 if re.fullmatch(r"[1-9][0-9]{6,14}", phone):
                     phone = "+" + phone   # забули плюс — додаємо самі
