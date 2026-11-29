@@ -110,6 +110,14 @@ ok("FloodWait понад ліміт: @g2 пропущена, дедлайн за
 Fake.flood = {}
 log = run()
 ok("наступний прогін: @g2 ще у вікні, не чіпаємо", len(Fake.forwards) == 2 and "У добовому вікні ще 1" in log)
+_orig_fwd = Fake.forward_messages
+async def _pause_after_first(self, target, msg):   # власник пише «пауза», поки прогін іде (сирий/153)
+    await _orig_fwd(self, target, msg)
+    open(os.path.join(tmp, "paused"), "w").close()
+Fake.forward_messages = _pause_after_first
+log = run()
+ok("«пауза» посеред прогону: решту груп не чіпаємо", len(Fake.forwards) == 1 and "зупиняю прогін на 1/2" in log)
+os.remove(os.path.join(tmp, "paused")); Fake.forward_messages = _orig_fwd
 Me.premium = False
 run()
 ok("без Premium: нічого не надіслано, тривога власнику в ЛС", not Fake.forwards and any(p == OWNER and "Premium" in t for p, t in Fake.sent))

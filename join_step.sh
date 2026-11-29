@@ -21,4 +21,6 @@ grep -q "СПИСОК ПРОЙДЕНО ПОВНІСТЮ" <<<"$out" || exit 0
 [ -f leads_seen.json ] || { echo "запам'ятати старі чати не вдалось — повторю наступної години" >> join.log; exit 1; }
 bash install.sh --cron >> join.log 2>&1 || { echo "install.sh --cron не вдався" >> join.log; exit 1; }
 venv/bin/python wizard_check.py done >> join.log 2>&1 || exit 1
-flock -w 60 /tmp/.tg-broadcast-cron.lock bash -c '{ crontab -l 2>/dev/null | grep -vF "$PWD/join_step.sh # tg-join-temp" || true; } | crontab -'   # лише свій рядок: інші акаунти можуть ще вступати
+# прибираємо лише свої тимчасові рядки (вступ і команди під час вступу): інші акаунти можуть ще вступати
+exec 6>/tmp/.tg-broadcast-cron.lock; flock -w 60 6 || true
+{ crontab -l 2>/dev/null | awk -v d="$PWD/" '!(index($0, "# tg-join-temp") && index($0, d))' || true; } | crontab -

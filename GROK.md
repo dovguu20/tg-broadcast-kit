@@ -369,8 +369,9 @@ vps 'bash -s' <<'EOF'
 set -euo pipefail
 chmod +x /root/broadcast/join_step.sh
 cd /root/broadcast && { flock -w 1800 session.lock venv/bin/python wizard_check.py joining || echo "ALERT_FAILED"; }
-{ crontab -l 2>/dev/null | grep -vF "/root/broadcast/join_step.sh # tg-join-temp" || true
+{ crontab -l 2>/dev/null | awk -v d="/root/broadcast/" '!(index($0, "# tg-join-temp") && index($0, d))' || true
   echo "7 * * * * bash /root/broadcast/join_step.sh # tg-join-temp"
+  echo "3-58/5 * * * * cd /root/broadcast && umask 077 && flock -n /root/broadcast/session.lock timeout 120 /root/broadcast/venv/bin/python lead_reply.py --commands >> /root/broadcast/lead_reply.log 2>&1 # tg-join-temp"
 } | crontab -
 cd /root/broadcast && nohup bash join_step.sh >/dev/null 2>&1 &
 sleep 1

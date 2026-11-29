@@ -28,12 +28,12 @@ def wait_text(seconds: float) -> str:
     return "приблизно через добу" if h >= 20 else f"приблизно через {h} год"
 
 
-def next_post(cron: str | None = None, now: datetime | None = None) -> str:
+def next_post(cron: str | None = None, now: datetime | None = None, base: str | None = None) -> str:
     """Скільки до першого прогону розсилки цієї папки — за її рядком у crontab (install.sh --cron)."""
     try:
         if cron is None:
             cron = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=10).stdout
-        line = next(l for l in cron.splitlines() if f"{BASE_DIR}/" in l and "broadcast.py" in l)
+        line = next(l for l in cron.splitlines() if f"{base or BASE_DIR}/" in l and "broadcast.py" in l)
         minute, hour = line.split()[:2]
         even = int(hour.split("-")[0]) % 2 if hour[0].isdigit() else 0   # «0 */2» або «40 1-23/2»
         now = (now or datetime.now()).replace(second=0, microsecond=0)
@@ -72,40 +72,108 @@ def spam_clean(reply: str) -> bool:
 PAUSE = os.path.join(BASE_DIR, "paused")   # є файл — broadcast.py пропускає прогін (команда власника «пауза»)
 
 
-def status_text() -> str:
-    """Відповідь власнику на «статус»: групи, остання і наступна розсилка, пауза."""
-    groups = [t for t in (CFG.get("TELEGRAM_TARGET_GROUPS") or "").split(",") if t.strip()]
-    try:
-        done = len(set(open(os.path.join(BASE_DIR, "joined_done.txt")).read().split()))
-    except OSError:
-        done = 0
-    lines = [f"📊 {label()}",
-             f"Групи: пройдено {min(done, len(groups))} з {len(groups)}"]
-    last = None
-    try:
-        with open(os.path.join(BASE_DIR, "cron.log"), "rb") as f:
-            f.seek(max(0, os.path.getsize(f.name) - 300_000))
-            tail = f.read().decode("utf-8", "replace")
-        last = re.findall(r"^(\d{4}-\d\d-\d\d \d\d:\d\d).*ФІНІШ \| варіант: \S+ \| надіслано: (\d+) .*усього: (\d+)", tail, re.M)
-    except OSError:
-        pass
-    if os.path.exists(PAUSE):
-        lines.append("Розсилка: ⏸ на паузі. Увімкнути — напиши «продовжити».")
-    else:
-        lines.append(f"Розсилка: працює, наступна — {next_post()}.")
-    if last:
-        t, sent, total = last[-1]
-        lines.append(f"Остання: {t[8:10]}.{t[5:7]} {t[11:]} — пост у {sent} з {total} груп.")
-    else:
-        lines.append("Остання: ще не було.")
-    lines.append("Команди: статус · пауза · продовжити")
-    return "\n".join(lines)
+def account_dirs() -> list:
+    """Усі акаунти розсилки на сервері: папки-сусіди broadcast, broadcast-2, ... з .env (як у setup.sh)."""
+    root, found = os.path.dirname(BASE_DIR), []
+    for name in os.listdir(root):
+        m = re.fullmatch(r"broadcast(?:-(\d+))?", name)
+        if m and os.path.isfile(os.path.join(root, name, ".env")):
+            found.append((int(m.group(1) or 1), os.path.join(root, name)))
+    dirs = [d for _, d in sorted(found)]
+    return dirs if BASE_DIR in dirs else [BASE_DIR]
 
 
-def label() -> str:
+def label(base: str | None = None) -> str:
     """«Акаунт 2 (name)» для повідомлень учню: номер — з назви папки (broadcast-2), як у розкладі install.sh."""
-    m = re.fullmatch(r"broadcast-(\d+)", os.path.basename(BASE_DIR))
-    return f"Акаунт {int(m.group(1)) if m else 1} ({BRAND})"
+    base = base or BASE_DIR
+    m = re.fullmatch(r"broadcast-(\d+)", os.path.basename(base))
+    brand = BRAND if base == BASE_DIR else (dotenv_values(os.path.join(base, ".env")).get("BRAND") or os.path.basename(base))
+    return f"Акаунт {int(m.group(1)) if m else 1} ({brand})"
+
+
+def _read(path: str, tail: int = 300_000) -> str:
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, os.path.getsize(path) - tail))
+            return f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+PARTS = ("groups", "broadcast", "schedule", "spam")
+
+
+def account_report(d: str, cron: str, parts=PARTS, now: datetime | None = None) -> list:
+    """Рядки звіту про один акаунт (папку d) для команд власника: групи, розсилка, розклад, @SpamBot."""
+    now = now or datetime.now()
+    cfg = dotenv_values(os.path.join(d, ".env"))
+    groups = [t for t in (cfg.get("TELEGRAM_TARGET_GROUPS") or "").split(",") if t.strip()]
+    joining = f"{d}/join_step.sh # tg-join-temp" in cron
+    line = next((l for l in cron.splitlines() if f"{d}/" in l and "broadcast.py" in l), "")
+    paused = os.path.exists(os.path.join(d, "paused"))
+    out = [label(d)]
+    if "groups" in parts:
+        done = min(len(set(_read(os.path.join(d, "joined_done.txt")).split())), len(groups))
+        log = _read(os.path.join(d, "join.log"))
+        s = f"Групи: пройдено {done} з {len(groups)}"
+        if log:
+            s += (f" (вступив {log.count('] ВСТУПИВ ->')}, заявки на модерацію {log.count('] заявка на модерацію ->')}, "
+                  f"нема групи {log.count('] нема такої групи ->')})")
+        if joining:
+            stop = os.path.join(d, "join.stop")
+            wait = os.path.getmtime(stop) - now.timestamp() if os.path.exists(stop) else 0
+            s += (f". ⏸ Telegram попросив паузу у вступі — продовжить сам, {wait_text(wait)}" if wait > 0
+                  else f". Вступає далі, ще ~{max(1, -(-(len(groups) - done) // 20))} год")
+        out.append(s)
+    if not line:
+        if "broadcast" in parts or "schedule" in parts:
+            out.append("Розсилка: увімкнеться сама, коли акаунт вступить у групи." if joining
+                       else "Розсилка: не налаштована до кінця — запусти майстер ще раз.")
+        return out
+    if "broadcast" in parts:
+        runs = re.findall(r"^(\d{4}-\d\d-\d\d \d\d:\d\d).*ФІНІШ \| варіант: \S+ \| надіслано: (\d+) .*усього: (\d+)",
+                          _read(os.path.join(d, "cron.log")), re.M)
+        today = [r for r in runs if r[0][:10] == now.strftime("%Y-%m-%d")]
+        out.append("Розсилка: ⏸ на паузі (увімкнути — «продовжити»)" if paused else "Розсилка: працює ✅")
+        if runs:
+            t, sent, total = runs[-1]
+            out.append(f"Остання: {t[8:10]}.{t[5:7]} {t[11:]} — пост у {sent} з {total} груп. "
+                       f"Сьогодні розсилок: {len(today)}, постів: {sum(int(r[1]) for r in today)}")
+        else:
+            out.append("Остання: ще не було")
+    if "schedule" in parts:
+        minute, hour = line.split()[:2]
+        odd = hour[0].isdigit() and int(hour.split("-")[0]) % 2
+        s = f"Розклад: кожні 2 год о :{int(minute):02d} ({'непарні' if odd else 'парні'} години)"
+        out.append(s + (", зараз на паузі" if paused else f", наступна — {next_post(cron, now, d)}"))
+    if "spam" in parts:
+        res = re.findall(r"^(?:(\d\d\.\d\d) )?\S+: (чисто|ОБМЕЖЕННЯ) \|", _read(os.path.join(d, "spamcheck.log"), 20_000), re.M)
+        if res:
+            when, state = res[-1]
+            out.append(f"@SpamBot: {'чисто' if state == 'чисто' else '⚠️ є обмеження'}" + (f" (перевірка {when})" if when else ""))
+    return out
+
+
+HELP = ("Команди (пиши будь-якому акаунту розсилки зі свого особистого):\n"
+        "аналіз — усе про всі акаунти\n"
+        "групи — як іде вступ у групи\n"
+        "розсилка — чи йде і скільки груп отримують пост\n"
+        "розклад — коли наступні розсилки\n"
+        "пауза / продовжити — зупинити / увімкнути всі акаунти\n"
+        "команди — цей список")
+
+
+def server_report(parts=PARTS, cron: str | None = None, now: datetime | None = None) -> str:
+    """Відповідь на «аналіз» (і «групи», «розсилка», «розклад» — його частини) по ВСІХ акаунтах сервера."""
+    now = now or datetime.now()
+    if cron is None:
+        try:
+            cron = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=10).stdout
+        except Exception:
+            cron = ""
+    dirs = account_dirs()
+    blocks = ["\n".join(account_report(d, cron, parts, now)) for d in dirs]
+    return f"📊 Сервер: акаунтів {len(dirs)} · {now:%d.%m %H:%M}\n\n" + "\n\n".join(blocks) + "\n\n" + HELP
 
 
 def broadcast_running() -> bool:

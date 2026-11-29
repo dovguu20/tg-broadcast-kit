@@ -279,6 +279,9 @@ async def main() -> None:
     streak = 0  # over-cap FloodWait підряд від сервера
 
     for i, target in enumerate(targets, 1):
+        if os.path.exists(os.path.join(BASE_DIR, "paused")):   # «пауза» посеред прогону — решту груп не чіпаємо
+            log.info("Власник поставив паузу — зупиняю прогін на %d/%d", i - 1, len(targets))
+            break
         # ponytail: Premium перевіряємо лише на старті прогону (вище). Перевірка перед
         # КОЖНОЮ групою коштувала get_me() на ітерацію (+107 запитів/прогін) і живила
         # account-level FloodWait. Стеля: якщо Premium злетить посеред прогону, решта

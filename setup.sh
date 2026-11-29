@@ -410,10 +410,12 @@ if crontab -l 2>/dev/null | grep -F "$DIR/" | grep -q "broadcast.py.*# tg-broadc
 fi
 [ -f join.log ] && { echo "  Як іде вступ у групи (останні рядки):"; grep "вступив\|зупинено\|ПРОЙДЕНО" join.log | tail -2 | sed 's/^/    /' || true; }
 exec 6>/tmp/.tg-broadcast-cron.lock; flock -w 60 6 || true
-{ crontab -l 2>/dev/null | grep -vF "$DIR/join_step.sh # tg-join-temp" || true
+{ crontab -l 2>/dev/null | awk -v d="$DIR/" '!(index($0, "# tg-join-temp") && index($0, d))' || true
   # акаунти вступають у різні хвилини (7, 27, 47), а не всі разом з однієї адреси
   n=1; [[ ${DIR##*/} =~ ^broadcast-([0-9]+)$ ]] && n=$((10#${BASH_REMATCH[1]}))
-  echo "$(( (7 + (n - 1) * 20) % 60 )) * * * * bash $DIR/join_step.sh # tg-join-temp"; } | crontab -
+  echo "$(( (7 + (n - 1) * 20) % 60 )) * * * * bash $DIR/join_step.sh # tg-join-temp"
+  # команди власника («аналіз», «пауза»…) і під час вступу; timeout — щоб не зайняти замок у хвилину партії (:07/:27/:47)
+  echo "3-58/5 * * * * cd $DIR && umask 077 && flock -n $DIR/session.lock timeout 120 $DIR/venv/bin/python lead_reply.py --commands >> $DIR/lead_reply.log 2>&1 # tg-join-temp"; } | crontab -
 exec 6>&-
 tell joining   # ще під замком акаунта: вступ у групи працює з тим самим входом
 flock -u 8; exec 8>&-   # відпускаємо акаунт, щоб вступ у групи міг почати одразу

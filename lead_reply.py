@@ -9,6 +9,7 @@ import common as k
 
 SEED = "--seed" in sys.argv
 DRY = "--dry" in sys.argv
+CMDS_ONLY = "--commands" in sys.argv   # під час вступу в групи (крон setup.sh): лише команди власника, лідів ще не рахуємо
 STATE = os.path.join(k.BASE_DIR, "leads_seen.json")
 
 
@@ -39,13 +40,38 @@ async def handle(cl, seen: dict, save=lambda: None) -> list:
     return new
 
 
-COMMANDS = {"статус": "status", "status": "status", "стат": "status", "cnfnec": "status",
-            "пауза": "pause", "pause": "pause", "стоп": "pause", "stop": "pause",
-            "продовжити": "resume", "продолжить": "resume", "resume": "resume", "поновити": "resume"}
+# Слово власника (лише літери, без регістру) → що відповісти. cnfnec / fyfkbp / fyfksp — те саме в англійській розкладці.
+COMMANDS = {**dict.fromkeys(("аналіз", "анализ", "аналiз", "analiz", "analysis", "fyfkbp", "fyfksp", "звіт", "отчет", "отчёт",
+                             "статус", "status", "стат", "cnfnec"), k.PARTS),
+            **dict.fromkeys(("групи", "группы", "групы", "groups", "вступ"), ("groups",)),
+            **dict.fromkeys(("розсилка", "рассылка", "розсилки", "рассылки", "broadcast"), ("broadcast", "schedule")),
+            **dict.fromkeys(("розклад", "расписание", "schedule", "крон", "cron"), ("schedule",)),
+            **dict.fromkeys(("команди", "команды", "допомога", "помощь", "help", "меню"), "help"),
+            **dict.fromkeys(("пауза", "pause", "стоп", "stop"), "pause"),
+            **dict.fromkeys(("продовжити", "продолжить", "resume", "поновити"), "resume")}
+
+
+def run_command(cmd) -> str:
+    """Виконати команду власника; пауза / продовжити — для ВСІХ акаунтів сервера (учень думає про розсилку як про одну)."""
+    if cmd == "help":
+        return k.HELP
+    if cmd == "pause":
+        for d in k.account_dirs():
+            with open(os.path.join(d, "paused"), "w") as f:
+                f.write(time.strftime("%Y-%m-%d %H:%M"))
+        return "⏸ Розсилку поставлено на паузу на всіх акаунтах сервера (якщо якийсь саме розсилає — зупиниться за хвилину-дві). Увімкнути — напиши «продовжити»."
+    if cmd == "resume":
+        for d in k.account_dirs():
+            try:   # інший акаунт міг щойно зняти ту саму паузу
+                os.remove(os.path.join(d, "paused"))
+            except FileNotFoundError:
+                pass
+        return "▶️ Розсилка знову працює на всіх акаунтах.\n\n" + k.server_report(("schedule",))
+    return k.server_report(cmd)
 
 
 async def owner_commands(cl) -> int:
-    """Непрочитані команди власника в особистих акаунту: статус / пауза / продовжити. Повертає, скільки виконано."""
+    """Непрочитані команди власника в особистих акаунту (COMMANDS). Повертає, скільки виконано."""
     done = 0
     async for dl in cl.iter_dialogs(limit=40):
         e = dl.entity
@@ -53,22 +79,13 @@ async def owner_commands(cl) -> int:
             continue
         # лише непрочитані: після команди акаунт міг сам написати власнику (🚀, тривога) — вони не мають її витіснити
         msgs = await cl.get_messages(e, limit=10, min_id=dl.dialog.read_inbox_max_id)
-        for m in reversed(msgs):   # від старішого до новішого: «пауза», потім «статус» — статус уже з паузою
+        for m in reversed(msgs):   # від старішого до новішого: «пауза», потім «аналіз» — звіт уже з паузою
             if m.out:
                 continue
             cmd = COMMANDS.get("".join(ch for ch in (m.message or "").lower() if ch.isalpha()))
             if not cmd or DRY:
                 continue
-            if cmd == "pause":
-                open(k.PAUSE, "w").write(time.strftime("%Y-%m-%d %H:%M"))
-                reply = f"⏸ {k.label()}: розсилку поставлено на паузу. Увімкнути — напиши «продовжити»."
-            elif cmd == "resume":
-                if os.path.exists(k.PAUSE):
-                    os.remove(k.PAUSE)
-                reply = f"▶️ {k.label()}: розсилка знову працює, наступна — {k.next_post()}."
-            else:
-                reply = k.status_text()
-            await cl.send_message(e, reply)
+            await cl.send_message(e, run_command(cmd))
             done += 1
         if not DRY:
             await cl.send_read_acknowledge(e)
@@ -83,7 +100,7 @@ async def main():
         seen = json.load(open(STATE))
     except Exception:
         seen = {}
-    if not os.path.exists(STATE) and not SEED:
+    if not os.path.exists(STATE) and not SEED and not CMDS_ONLY:
         print("нема leads_seen.json — спершу запусти з --seed")
         return
     cl, cp = k.client("lr")
@@ -100,6 +117,8 @@ async def main():
                     print(f"виконано команд власника: {n}")
             except Exception as err:   # команда не має зупиняти сповіщення про лідів
                 print(f"команди власника: {type(err).__name__}: {err}")
+        if CMDS_ONLY:
+            return
         try:
             new = await handle(cl, seen, save=lambda: k.save_json(STATE, seen))
         finally:

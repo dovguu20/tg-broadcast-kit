@@ -24,7 +24,7 @@ async def main():
             print(f"{who}: @SpamBot не відповів — перевірку пропускаю (це не обмеження)")
             return
         clean = k.spam_clean(reply)
-        print(f"{who}: {'чисто' if clean else 'ОБМЕЖЕННЯ'} | {reply[:120]}")
+        print(f"{time.strftime('%d.%m')} {who}: {'чисто' if clean else 'ОБМЕЖЕННЯ'} | {reply[:120]}")   # дата — для «аналіз»
         if clean:
             return
         sig = time.strftime("%Y-%m-%d")  # та сама проблема — не частіше разу на добу

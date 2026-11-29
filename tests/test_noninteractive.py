@@ -30,9 +30,9 @@ CODE_SECRET = "CODE-ZXQ-918273"
 PASSWORD_SECRET = "CLOUD-ZXQ-secret"
 
 
-def check(name: str, cond: bool) -> None:
+def check(name: str, cond: bool, detail: object = "") -> None:
     if not cond:
-        raise SystemExit("FAIL " + name)
+        raise SystemExit(f"FAIL {name}\n{detail}")
     print("ok  ", name)
 
 
@@ -391,7 +391,10 @@ def test_several_accounts(tmp: Path, store: Path, cron_env: dict) -> None:
     run(first, "install.sh", "--cron")
     store.write_text(store.read_text(encoding="utf-8")
                      + f"7 * * * * bash {first}/join_step.sh # tg-join-temp\n"
-                     + f"7 * * * * bash {second}/join_step.sh # tg-join-temp\n", encoding="utf-8")
+                     + f"7 * * * * bash {second}/join_step.sh # tg-join-temp\n"
+                     + f"3-58/5 * * * * cd {first} && flock -n {first}/session.lock timeout 120 {first}/venv/bin/python lead_reply.py --commands # tg-join-temp\n"
+                     + f"3-58/5 * * * * cd {second} && flock -n {second}/session.lock timeout 120 {second}/venv/bin/python lead_reply.py --commands # tg-join-temp\n",
+                     encoding="utf-8")
     proc = run(second, "install.sh", "--cron")
     a, b = mine(first), mine(second)
     check("другий акаунт: свої 5 рядків, перший цілий",
@@ -420,8 +423,21 @@ def test_several_accounts(tmp: Path, store: Path, cron_env: dict) -> None:
     (second / "leads_seen.json").write_text("{}", encoding="utf-8")
     proc = run(second, "join_step.sh")
     cron = store.read_text(encoding="utf-8")
-    check("join_step прибирає лише свій рядок вступу",
-          proc.returncode == 0 and f"{second}/join_step.sh" not in cron and f"{first}/join_step.sh # tg-join-temp" in cron)
+    check("join_step прибирає лише свої рядки вступу й команд під час вступу",
+          proc.returncode == 0 and f"{second}/join_step.sh" not in cron and f"{second}/venv/bin/python lead_reply.py --commands" not in cron
+          and f"{first}/join_step.sh # tg-join-temp" in cron and f"{first}/venv/bin/python lead_reply.py --commands" in cron, cron)
+    # і навпаки: /root/broadcast/ — префікс /root/broadcast-2/ без слеша; перший не має стерти рядки другого
+    store.write_text(cron + f"7 * * * * bash {second}/join_step.sh # tg-join-temp\n", encoding="utf-8")
+    fake1 = first / "venv" / "bin"
+    fake1.mkdir(parents=True, exist_ok=True)
+    shutil.copy(fake / "python", fake1 / "python")
+    (first / "leads_seen.json").write_text("{}", encoding="utf-8")
+    before = mine(second)
+    proc = run(first, "join_step.sh")
+    cron2 = store.read_text(encoding="utf-8")
+    check("join_step першого не чіпає рядки другого", proc.returncode == 0 and "# tg-join-temp" in cron2
+          and f"{first}/join_step.sh" not in cron2 and f"{second}/join_step.sh # tg-join-temp" in cron2
+          and mine(second) == before, cron2)
 
     # Прогін розсилки другого акаунта не «займає» перший.
     if not Path("/proc/self/cwd").exists():
@@ -698,27 +714,66 @@ def test_owner_tools() -> None:
         with contextlib.redirect_stdout(io.StringIO()):
             check("нема «старт» — 1", asyncio.run(wizard_check.main("find_owner")) == 1)
 
-        with tempfile.TemporaryDirectory() as d:
-            common.BASE_DIR, common.PAUSE, common.OWNER = d, os.path.join(d, "paused"), 9
+        with tempfile.TemporaryDirectory() as root:
+            # сирий/153: «аналіз» по ВСІХ акаунтах сервера; акаунт 1 розсилає, акаунт 2 ще вступає
+            a1, a2 = os.path.join(root, "broadcast"), os.path.join(root, "broadcast-2")
+            for d, brand in ((a1, "@acc1"), (a2, "@acc2")):
+                os.makedirs(d)
+                Path(d, ".env").write_text(f"BRAND={brand}\nTELEGRAM_TARGET_GROUPS=@g1,@g2,@g3\n", encoding="utf-8")
+            os.makedirs(os.path.join(root, "broadcast-old"))   # не акаунт: нема .env і не та назва
+            common.BASE_DIR, common.PAUSE, common.OWNER = a1, os.path.join(a1, "paused"), 9
+            today = datetime.now().strftime("%Y-%m-%d")
+            Path(a1, "cron.log").write_text(f"{today} 14:00:01 INFO === ФІНІШ | варіант: A | надіслано: 76 | помилок: 5 | усього: 81 | у вікні: 0 ===\n", encoding="utf-8")
+            Path(a1, "joined_done.txt").write_text("@g1\n@g2\n@g3\n", encoding="utf-8")
+            Path(a1, "spamcheck.log").write_text("27.11 acc1: ОБМЕЖЕННЯ | x\n28.11 acc1: чисто | Good news\nacc1: @SpamBot не відповів — перевірку пропускаю\n", encoding="utf-8")
+            Path(a2, "joined_done.txt").write_text("@g1\n@g2\n", encoding="utf-8")
+            Path(a2, "join.log").write_text("acc2: у списку 3\n  [1] ВСТУПИВ -> @g1\n  [2] заявка на модерацію -> @g2\n", encoding="utf-8")
+            cron = (f"0 */2 * * * cd {a1} && flock -n {a1}/session.lock timeout 7000 {a1}/venv/bin/python broadcast.py # tg-broadcast-kit\n"
+                    f"27 * * * * bash {a2}/join_step.sh # tg-join-temp\n")
+            real_report = common.server_report
+            common.server_report = lambda parts=common.PARTS: real_report(parts, cron=cron)
+            check("акаунти сервера — лише broadcast і broadcast-N з .env, по номеру", common.account_dirs() == [a1, a2])
             lead_reply.DRY = False
-            Path(d, "cron.log").write_text("2026-11-28 14:00:01 INFO === ФІНІШ | варіант: A | надіслано: 76 | помилок: 5 | усього: 81 | у вікні: 0 ===\n", encoding="utf-8")
             owner = user(9, "Макс")
-            cl = Client([Dialog(owner, Msg("пауза"), unread=2)], history=[Msg("пауза"), Msg("статус")])
+            cl = Client([Dialog(owner, Msg("пауза"), unread=2)], history=[Msg("пауза"), Msg("Аналіз!")])
             asyncio.run(lead_reply.owner_commands(cl))
-            check("«пауза» ставить паузу", os.path.exists(common.PAUSE) and "паузу" in cl.sent[0])
-            check("«статус» після паузи — з паузою й останньою розсилкою",
-                  "на паузі" in cl.sent[1] and "76 з 81" in cl.sent[1] and cl.read == 1)
-            os.remove(common.PAUSE)
-            cl = Client([Dialog(owner, Msg("пауза"), unread=1)], history=[Msg("пауза"), Msg("🚀 пішла", out=True), Msg("⚠️", out=True)])
+            check("«пауза» — на всіх акаунтах сервера", all(os.path.exists(os.path.join(d, "paused")) for d in (a1, a2)) and "паузу" in cl.sent[0])
+            r = cl.sent[1]
+            check("«аналіз» — обидва акаунти, пауза, остання розсилка, сьогодні, @SpamBot",
+                  "акаунтів 2" in r and "Акаунт 1 (" in r and "Акаунт 2 (@acc2)" in r and "на паузі" in r and "76 з 81" in r
+                  and "Сьогодні розсилок: 1, постів: 76" in r and "@SpamBot: чисто (перевірка 28.11)" in r and cl.read == 1, r)
+            check("«аналіз» — акаунт, що вступає: прогрес, заявки, розсилка ще не ввімкнена",
+                  "пройдено 2 з 3 (вступив 1, заявки на модерацію 1, нема групи 0). Вступає далі" in r
+                  and "увімкнеться сама, коли акаунт вступить" in r, r)
+            Path(a2, "join.stop").touch(); os.utime(Path(a2, "join.stop"), (time.time() + 7200,) * 2)
+            cl = Client([Dialog(owner, Msg("розклад"), unread=1)], history=[Msg("групи"), Msg("розклад"), Msg("команди")])
             asyncio.run(lead_reply.owner_commands(cl))
-            check("команду після неї не витісняють наші ж повідомлення (🚀, тривоги)", os.path.exists(common.PAUSE))
-            cl = Client([Dialog(owner, Msg("продовжити"), unread=1), Dialog(user(5, "Лід"), Msg("статус"), unread=1)],
-                        history=[Msg("продовжити")])
+            check("«групи» — пауза від Telegram у вступі, без розкладу", "Telegram попросив паузу" in cl.sent[0] and "Розклад" not in cl.sent[0], cl.sent[0])
+            check("«розклад» — хвилина і парні години, без груп", "о :00 (парні години)" in cl.sent[1] and "Групи" not in cl.sent[1], cl.sent[1])
+            check("«команди» — список команд", cl.sent[2] == common.HELP)
+            cl = Client([Dialog(owner, Msg("пауза"), unread=1)], history=[Msg("продовжити"), Msg("🚀 пішла", out=True), Msg("⚠️", out=True)])
             asyncio.run(lead_reply.owner_commands(cl))
-            check("«продовжити» знімає паузу; ліду не відповідаємо", not os.path.exists(common.PAUSE) and len(cl.sent) == 1)
+            check("команду після неї не витісняють наші ж повідомлення (🚀, тривоги); «продовжити» — усі акаунти",
+                  not any(os.path.exists(os.path.join(d, "paused")) for d in (a1, a2)) and "наступна" in cl.sent[0], cl.sent)
+            cl = Client([Dialog(owner, Msg("x"), unread=1), Dialog(user(5, "Лід"), Msg("статус"), unread=1)],
+                        history=[Msg("статус")])
+            asyncio.run(lead_reply.owner_commands(cl))
+            check("ліду не відповідаємо", len(cl.sent) == 1)
             cl = Client([Dialog(owner, Msg("старт"), unread=1)], history=[Msg("старт")])
             asyncio.run(lead_reply.owner_commands(cl))
             check("«старт» з кроку 4 — не команда", cl.sent == [])
+            # --commands (крон під час вступу): без leads_seen.json, лідів не чіпає
+            cl = Client([Dialog(owner, Msg("групи"), unread=1), Dialog(user(5, "Лід"), Msg("привіт"))], history=[Msg("групи")])
+            real_state, real_running = lead_reply.STATE, common.broadcast_running
+            lead_reply.STATE, lead_reply.CMDS_ONLY, common.broadcast_running = os.path.join(a2, "leads_seen.json"), True, (lambda: False)
+            common.client = lambda tag: (cl, None)
+            try:
+                asyncio.run(lead_reply.main())
+            finally:
+                lead_reply.STATE, lead_reply.CMDS_ONLY, common.broadcast_running = real_state, False, real_running
+                common.server_report = real_report
+            check("--commands: відповідає на команду, лідів не рахує", len(cl.sent) == 1 and "Групи" in cl.sent[0]
+                  and not os.path.exists(os.path.join(a2, "leads_seen.json")))
     finally:
         common.client, common.cleanup, common.OWNER, common.BASE_DIR, common.PAUSE = real
 
