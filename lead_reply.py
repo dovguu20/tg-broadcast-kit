@@ -73,10 +73,14 @@ def run_command(cmd) -> str:
 async def owner_commands(cl) -> int:
     """Непрочитані команди власника в особистих акаунту (COMMANDS). Повертає, скільки виконано."""
     done = 0
-    async for dl in cl.iter_dialogs(limit=40):
+    # Без limit: акаунт у 81 групі, групи пишуть безперервно — чат власника за хвилини тоне нижче 40-го,
+    # і з limit=40 команда лишалась без відповіді назавжди (під час вступу, поки груп 20, усе працювало).
+    async for dl in cl.iter_dialogs():
         e = dl.entity
-        if not isinstance(e, User) or e.id != k.OWNER or not dl.unread_count:
+        if not isinstance(e, User) or e.id != k.OWNER:
             continue
+        if not dl.unread_count:
+            break
         # лише непрочитані: після команди акаунт міг сам написати власнику (🚀, тривога) — вони не мають її витіснити
         msgs = await cl.get_messages(e, limit=10, min_id=dl.dialog.read_inbox_max_id)
         for m in reversed(msgs):   # від старішого до новішого: «пауза», потім «аналіз» — звіт уже з паузою
@@ -87,8 +91,10 @@ async def owner_commands(cl) -> int:
                 continue
             await cl.send_message(e, run_command(cmd))
             done += 1
-        if not DRY:
-            await cl.send_read_acknowledge(e)
+        if msgs and not DRY:
+            # до id найновішого з ОБРОБЛЕНИХ: «прочитати все» з'їло б команду, що прийшла між читанням і позначкою
+            await cl.send_read_acknowledge(e, max_id=msgs[0].id)
+        break   # чат власника один
     return done
 
 

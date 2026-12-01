@@ -681,7 +681,10 @@ def test_owner_tools() -> None:
         return User(id=uid, first_name=name, bot=bot, is_self=is_self, username=username)
 
     class Msg:
-        def __init__(self, text, out=False): self.message, self.out, self.date = text, out, datetime.now(timezone.utc)
+        n = 0
+        def __init__(self, text, out=False):
+            Msg.n += 1
+            self.id, self.message, self.out, self.date = Msg.n, text, out, datetime.now(timezone.utc)
 
     class Dialog:
         def __init__(self, entity, msg, unread=0):
@@ -689,14 +692,15 @@ def test_owner_tools() -> None:
             self.dialog = type("D", (), {"read_inbox_max_id": 0})()
 
     class Client:
-        def __init__(self, dialogs, history=None): self.dialogs, self.history, self.sent, self.read = dialogs, history or [], [], 0
+        def __init__(self, dialogs, history=None):
+            self.dialogs, self.history, self.sent, self.read, self.read_max = dialogs, history or [], [], 0, None
         async def get_me(self): return user(1, "acc", is_self=True)
-        async def iter_dialogs_gen(self):
-            for d in self.dialogs: yield d
-        def iter_dialogs(self, limit=None): return self.iter_dialogs_gen()
+        async def iter_dialogs_gen(self, limit):
+            for d in self.dialogs[:limit]: yield d   # як Telegram: limit = лише найсвіжіші чати
+        def iter_dialogs(self, limit=None): return self.iter_dialogs_gen(limit)
         async def get_messages(self, e, limit=None, min_id=0): return list(reversed(self.history))[:limit]
         async def send_message(self, e, text): self.sent.append(text)
-        async def send_read_acknowledge(self, e): self.read += 1
+        async def send_read_acknowledge(self, e, max_id=None): self.read, self.read_max = self.read + 1, max_id
         async def connect(self): pass
         async def disconnect(self): pass
 
@@ -755,13 +759,28 @@ def test_owner_tools() -> None:
             asyncio.run(lead_reply.owner_commands(cl))
             check("команду після неї не витісняють наші ж повідомлення (🚀, тривоги); «продовжити» — усі акаунти",
                   not any(os.path.exists(os.path.join(d, "paused")) for d in (a1, a2)) and "наступна" in cl.sent[0], cl.sent)
-            cl = Client([Dialog(owner, Msg("x"), unread=1), Dialog(user(5, "Лід"), Msg("статус"), unread=1)],
+            # лід — ПЕРЕД власником: після чату власника обхід зупиняється, інакше перевірка нічого б не ловила
+            cl = Client([Dialog(user(5, "Лід"), Msg("статус"), unread=1), Dialog(owner, Msg("x"), unread=1)],
                         history=[Msg("статус")])
             asyncio.run(lead_reply.owner_commands(cl))
             check("ліду не відповідаємо", len(cl.sent) == 1)
+            cl = Client([Dialog(user(5, "Лід"), Msg("статус"), unread=1), Dialog(owner, Msg("аналіз"), unread=0)],
+                        history=[Msg("аналіз")])
+            asyncio.run(lead_reply.owner_commands(cl))
+            check("у власника нема непрочитаного — нічого не шле і не позначає", cl.sent == [] and cl.read == 0, cl.sent)
             cl = Client([Dialog(owner, Msg("старт"), unread=1)], history=[Msg("старт")])
             asyncio.run(lead_reply.owner_commands(cl))
             check("«старт» з кроку 4 — не команда", cl.sent == [])
+            # Після вступу у 81 групу чат власника за хвилини тоне нижче 40-го (групи пишуть безперервно):
+            # з limit=40 команда лишалась без відповіді назавжди, хоча під час вступу (20 груп) усе працювало.
+            busy = [Dialog(type("Chat", (), {"id": 1000 + i})(), Msg("реклама")) for i in range(60)]
+            cmd = Msg("АНАЛІЗ")
+            cl = Client([Dialog(user(5, "Лід"), Msg("аналіз"), unread=1)] + busy + [Dialog(owner, cmd, unread=1)], history=[cmd])
+            asyncio.run(lead_reply.owner_commands(cl))
+            check("чат власника нижче 40-го (акаунт у 81 групі) — команду бачить і відповідає один раз",
+                  len(cl.sent) == 1 and "акаунтів 2" in cl.sent[0], cl.sent)
+            check("прочитаним позначає до id обробленого повідомлення (не «все»: нова команда між читанням і позначкою не загубиться)",
+                  cl.read == 1 and cl.read_max == cmd.id, cl.read_max)
             # --commands (крон під час вступу): без leads_seen.json, лідів не чіпає
             cl = Client([Dialog(owner, Msg("групи"), unread=1), Dialog(user(5, "Лід"), Msg("привіт"))], history=[Msg("групи")])
             real_state, real_running = lead_reply.STATE, common.broadcast_running
