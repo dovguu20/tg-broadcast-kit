@@ -807,6 +807,59 @@ def test_owner_tools() -> None:
         common.client, common.cleanup, common.OWNER, common.BASE_DIR, common.PAUSE = real
 
 
+def test_add_groups() -> None:
+    """Команда власника «додати» (сирий/267): теги одним повідомленням → у .env УСІХ акаунтів і вступ у них."""
+    import common
+    import lead_reply
+    real = common.BASE_DIR, lead_reply.ADDING, os.environ["PATH"]
+    with tempfile.TemporaryDirectory() as root:
+        dirs = [os.path.join(root, "broadcast"), os.path.join(root, "broadcast-2")]
+        for d in dirs:
+            os.mkdir(d)
+            Path(d, ".env").write_text("OWNER_ID=1\nTELEGRAM_TARGET_GROUPS=@Old_one,@old_two\nBRAND=x\n", encoding="utf-8")
+        store = Path(root, "cron.txt")
+        store.write_text(f"0 */2 * * * cd {dirs[0]} && x broadcast.py # tg-broadcast-kit\n", encoding="utf-8")
+        bin_ = Path(root, "bin"); bin_.mkdir()
+        (bin_ / "crontab").write_text(f'#!/bin/bash\nif [ "$1" = -l ]; then cat {store}; else cat > {store}; fi\n', encoding="utf-8")
+        os.chmod(bin_ / "crontab", 0o755)
+        os.environ["PATH"] = f"{bin_}:{real[2]}"
+        common.BASE_DIR, lead_reply.ADDING = dirs[0], os.path.join(dirs[0], "adding")
+        try:
+            tags, bad = common.parse_tags("@new_group\nhttps://t.me/Second_Group/15, t.me/+AbCdEf old_one @new_group xx")
+            check("теги: @, посилання, без @; приватне і коротке — ні; без повторів",
+                  tags == ["@new_group", "@Second_Group", "@old_one"] and bad == ["t.me/+AbCdEf", "xx"], (tags, bad))
+            check("«додати» без тегів — чекає теги", "Чекаю теги" in lead_reply.reply_to("Додати") and os.path.exists(lead_reply.ADDING))
+            check("«аналіз» під час очікування — звичайна команда", lead_reply.reply_to("групи") is not None and os.path.exists(lead_reply.ADDING))
+            check("сміття замість тегів — просить ще раз", "Не бачу тегів" in lead_reply.reply_to("привіт"))
+            out = lead_reply.reply_to("@new_group\n@Second_Group\n@OLD_ONE\nt.me/+secret")
+            envs = [common.dotenv_values(os.path.join(d, ".env"))["TELEGRAM_TARGET_GROUPS"] for d in dirs]
+            cron = store.read_text(encoding="utf-8")
+            check("додано на обидва акаунти, старі на місці", all(e == "@Old_one,@old_two,@new_group,@Second_Group" for e in envs), envs)
+            check("відповідь: що додано, що вже було, що не підійшло",
+                  "Додано 2" in out and "Вже були в списку: @OLD_ONE" in out and "t.me/+secret" in out, out)
+            check("вступ поставлено кожному акаунту у свою хвилину, розклад цілий",
+                  f"7 * * * * bash {dirs[0]}/join_step.sh # tg-join-temp" in cron
+                  and f"27 * * * * bash {dirs[1]}/join_step.sh # tg-join-temp" in cron and "broadcast.py # tg-broadcast-kit" in cron, cron)
+            check("після додавання більше не чекає; .env лише для root",
+                  not os.path.exists(lead_reply.ADDING) and lead_reply.reply_to("@another_group") is None
+                  and stat.S_IMODE(os.stat(os.path.join(dirs[1], ".env")).st_mode) == 0o600)
+            check("повтор — нічого не додає і не дублює вступ",
+                  "Нових груп не додано" in lead_reply.reply_to("додати @new_group") and store.read_text(encoding="utf-8") == cron)
+            many = " ".join(f"@group_{i:03d}" for i in range(200))
+            out = lead_reply.reply_to("додати " + many)
+            n = len(common.dotenv_values(os.path.join(dirs[0], ".env"))["TELEGRAM_TARGET_GROUPS"].split(","))
+            check("стеля 150 груп на акаунт", n == common.MAX_GROUPS and "не влізло" in out, (n, out))
+            (bin_ / "crontab").write_text("#!/bin/bash\necho 'cron down' >&2; exit 1\n", encoding="utf-8")
+            try:
+                common._schedule_join(dirs)
+                failed = False
+            except RuntimeError:
+                failed = True
+            check("crontab не прочитався — розклад не перезаписуємо", failed and store.read_text(encoding="utf-8") != "")
+        finally:
+            common.BASE_DIR, lead_reply.ADDING, os.environ["PATH"] = real
+
+
 def main() -> None:
     test_decisions()
     test_owner_tools()
@@ -814,6 +867,7 @@ def main() -> None:
     test_qr_login()
     test_join_pause()
     test_owner_messages()
+    test_add_groups()
     test_unsupported_delivery()
     with tempfile.TemporaryDirectory(prefix="kit-noninteractive-") as raw:
         tmp = Path(raw)

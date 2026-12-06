@@ -160,7 +160,102 @@ HELP = ("Команди (пиши будь-якому акаунту розси�
         "розсилка — чи йде і скільки груп отримують пост\n"
         "розклад — коли наступні розсилки\n"
         "пауза / продовжити — зупинити / увімкнути всі акаунти\n"
+        "додати — додати свої групи на всі акаунти\n"
         "команди — цей список")
+
+
+# ponytail: стеля — прогін іде по групах з паузою до 40 с, 150 груп ≈ 100 хв < timeout 7000 с у crontab.example
+# і < 2 год між прогонами. Більше груп — ділити список на кілька прогонів.
+MAX_GROUPS = 150
+
+
+def parse_tags(text: str) -> tuple:
+    """Теги груп з повідомлення власника: @name, t.me/name або просто name — через пробіл, кому, у стовпчик.
+    -> (["@name", ...] без повторів, [що не підійшло])"""
+    tags, bad, seen = [], [], set()
+    for tok in re.split(r"[\s,;]+", text):
+        tok = tok.strip().rstrip(".")
+        if not tok:
+            continue
+        m = re.fullmatch(r"(?:https?://)?(?:www\.)?(?:t|telegram)\.me/([^/?#]+)(?:/\d+)?/?(?:\?.*)?", tok, re.I)
+        name = m.group(1) if m else tok.removeprefix("@")
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,31}", name):   # приватні t.me/+… і joinchat сюди не проходять
+            bad.append(tok)
+        elif name.lower() not in seen:
+            seen.add(name.lower())
+            tags.append("@" + name)
+    return tags, bad
+
+
+def _schedule_join(dirs: list) -> None:
+    """Вступ у нові групи — той самий join_step.sh щогодини, що й при установці (setup.sh, крок 6/6).
+    Коли список пройдено, join_step.sh сам прибирає цей рядок."""
+    import fcntl
+    with open("/tmp/.tg-broadcast-cron.lock", "a") as lock:   # той самий замок, що в setup.sh / install.sh
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        got = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=10)
+        if got.returncode != 0:   # не прочитали розклад — не пишемо, інакше стерли б його
+            raise RuntimeError("не вдалось прочитати crontab: " + got.stderr.strip())
+        add = []
+        for d in dirs:
+            if f"{d}/join_step.sh # tg-join-temp" in got.stdout:
+                continue
+            m = re.fullmatch(r"broadcast-(\d+)", os.path.basename(d))
+            n = int(m.group(1)) if m else 1
+            add.append(f"{(7 + (n - 1) * 20) % 60} * * * * bash {d}/join_step.sh # tg-join-temp")
+        if add:
+            subprocess.run(["crontab", "-"], input=got.stdout.rstrip("\n") + "\n" + "\n".join(add) + "\n",
+                           text=True, check=True, timeout=10)
+
+
+def add_groups(tags: list) -> str:
+    """Дописати групи в TELEGRAM_TARGET_GROUPS усіх акаунтів сервера і поставити вступ у них. -> відповідь власнику."""
+    dirs, added, had, full, changed = account_dirs(), [], [], [], []
+    for d in dirs:
+        path = os.path.join(d, ".env")
+        cur = [t.strip() for t in (dotenv_values(path).get("TELEGRAM_TARGET_GROUPS") or "").split(",") if t.strip()]
+        have = {t.lower().removeprefix("@") for t in cur}
+        fresh = [t for t in tags if t.lower().removeprefix("@") not in have]
+        room = max(0, MAX_GROUPS - len(cur))
+        had += [t for t in tags if t not in fresh and t not in had]
+        if len(fresh) > room:
+            full.append(f"{label(d)}: не влізло {len(fresh) - room}")
+            fresh = fresh[:room]
+        if not fresh:
+            continue
+        lines = open(path, encoding="utf-8").read().splitlines()
+        line = "TELEGRAM_TARGET_GROUPS=" + ",".join(cur + fresh)
+        i = next((i for i, l in enumerate(lines) if l.startswith("TELEGRAM_TARGET_GROUPS=")), None)
+        if i is None:
+            lines.append(line)
+        else:
+            lines[i] = line
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        changed.append(d)
+        added += [t for t in fresh if t not in added]
+    if changed:
+        _schedule_join(changed)
+    out = []
+    if added:
+        out.append(f"✅ Додано {len(added)} груп на акаунти ({len(changed)} з {len(dirs)}): " + ", ".join(added))
+        out.append(f"Акаунти самі вступлять у нові групи — по 20 щогодини, ~{-(-len(added) // 20)} год. "
+                   "Після вступу пост піде і туди. Як іде — напиши «групи».")
+    else:
+        out.append("Нових груп не додано.")
+    if had:
+        out.append("Вже були в списку: " + ", ".join(had))
+    if full:
+        out.append(f"Ліміт — {MAX_GROUPS} груп на акаунт. " + "; ".join(full))
+    return "\n".join(out)
+
+
+def broadcast_started(base: str | None = None) -> bool:
+    """Розсилка цієї папки вже ходила (є прогін у cron.log) — тобто вступ іде в ДОДАНІ групи, а не при установці."""
+    return "ФІНІШ |" in _read(os.path.join(base or BASE_DIR, "cron.log"))
 
 
 def server_report(parts=PARTS, cron: str | None = None, now: datetime | None = None) -> str:
@@ -264,3 +359,13 @@ async def alert(cl, text: str) -> None:
         print("ТРИВОГА не надіслана (OWNER_ID порожній):", text)
         return
     print("тривогу надіслано власнику")
+
+
+if __name__ == "__main__":
+    # Те саме, що «додати» в Telegram, — для Термінала чи помічника на сервері:
+    #   cd /root/broadcast && venv/bin/python common.py @група1 @група2 ...
+    import sys
+    found, wrong = parse_tags(" ".join(sys.argv[1:]))
+    if wrong:
+        print("Не схоже на тег групи (потрібен публічний @тег, не приватне посилання):", ", ".join(wrong))
+    print(add_groups(found) if found else "Напиши теги груп після команди: venv/bin/python common.py @група1 @група2")

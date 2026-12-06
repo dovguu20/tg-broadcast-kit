@@ -49,6 +49,48 @@ COMMANDS = {**dict.fromkeys(("аналіз", "анализ", "аналiз", "ana
             **dict.fromkeys(("команди", "команды", "допомога", "помощь", "help", "меню"), "help"),
             **dict.fromkeys(("пауза", "pause", "стоп", "stop"), "pause"),
             **dict.fromkeys(("продовжити", "продолжить", "resume", "поновити"), "resume")}
+ADD_WORDS = ("додати", "добавить", "додать", "add", "ljlfnb")   # ljlfnb — «додати» в англійській розкладці
+CANCEL_WORDS = ("скасувати", "отмена", "отменить", "відміна", "cancel")
+ADDING = os.path.join(k.BASE_DIR, "adding")   # є файл (свіжий) — чекаємо від власника теги груп після «додати»
+ADD_WAIT = 3600
+
+
+def reply_to(text: str):
+    """Відповідь на повідомлення власника або None, якщо це не команда."""
+    parts = text.strip().split(None, 1)   # «додати @a @b» або «додати» і теги в наступному рядку
+    first, rest = (parts + ["", ""])[:2]
+    word = "".join(ch for ch in first.lower() if ch.isalpha())
+    waiting = os.path.exists(ADDING) and time.time() - os.path.getmtime(ADDING) < ADD_WAIT
+    if word in ADD_WORDS:
+        if rest.strip():
+            return add_reply(rest)
+        open(ADDING, "w").close()
+        return ("Чекаю теги груп. Кинь їх одним повідомленням — у стовпчик, через кому чи пробіл, "
+                "можна посиланнями t.me/…\nПриклад:\n@group_one\n@group_two\n\nПередумав — напиши «скасувати».")
+    cmd = COMMANDS.get("".join(ch for ch in text.lower() if ch.isalpha()))
+    if cmd:
+        return run_command(cmd)
+    if waiting and word in CANCEL_WORDS:
+        os.remove(ADDING)
+        return "Добре, нічого не додаю."
+    if waiting:
+        return add_reply(text)
+    return None
+
+
+def add_reply(text: str) -> str:
+    tags, bad = k.parse_tags(text)
+    if not tags:
+        return ("Не бачу тегів груп. Потрібні публічні групи: @назва або посилання t.me/назва. "
+                "Надішли ще раз або напиши «скасувати».")
+    try:
+        os.remove(ADDING)
+    except FileNotFoundError:
+        pass
+    out = k.add_groups(tags)
+    if bad:
+        out += "\nНе підійшли (приватне посилання чи не тег): " + ", ".join(bad[:20])
+    return out
 
 
 def run_command(cmd) -> str:
@@ -86,10 +128,12 @@ async def owner_commands(cl) -> int:
         for m in reversed(msgs):   # від старішого до новішого: «пауза», потім «аналіз» — звіт уже з паузою
             if m.out:
                 continue
-            cmd = COMMANDS.get("".join(ch for ch in (m.message or "").lower() if ch.isalpha()))
-            if not cmd or DRY:
+            if DRY:
                 continue
-            await cl.send_message(e, run_command(cmd))
+            answer = reply_to(m.message or "")
+            if answer is None:
+                continue
+            await cl.send_message(e, answer)
             done += 1
         if msgs and not DRY:
             # до id найновішого з ОБРОБЛЕНИХ: «прочитати все» з'їло б команду, що прийшла між читанням і позначкою

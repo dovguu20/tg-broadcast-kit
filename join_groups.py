@@ -76,7 +76,7 @@ async def main():
             # Учень бачить, що вступ іде, і скільки ще чекати (партія щогодини, join_step.sh).
             try:
                 await k.alert(cl, f"⏳ {k.label()}: пройдено {len(TARGETS) - left} з {len(TARGETS)} груп. "
-                                  f"Ще ~{-(-left // LIMIT)} год — потім розсилка ввімкнеться сама.")
+                                  f"Ще ~{-(-left // LIMIT)} год" + ("." if k.broadcast_started() else " — потім розсилка ввімкнеться сама."))
             except Exception as e:
                 print("повідомлення про прогрес не надіслалось:", type(e).__name__)
     finally:
