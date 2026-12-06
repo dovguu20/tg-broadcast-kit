@@ -281,8 +281,19 @@ if ! grep -q "premium=True" <<<"$ACCT"; then
   echo "  Увімкни Premium і запусти майстер ще раз:  bash setup.sh"; exit 1
 fi
 ok "Telegram Premium є"
+# wizard_check.py → 5: Telegram скасував вхід цього акаунта на сервері. Це не мережа: повтор не допоможе.
+lost() {
+  [ "$1" = 5 ] || return 0
+  say "⛔️ Telegram завершив вхід акаунта $USERNAME на цьому сервері (акаунт «вилетів»)."
+  echo "  Це не інтернет: повторні спроби тут не допоможуть."
+  echo "  Відкрий цей акаунт на телефоні: чи він працює, чи не просить увійти заново,"
+  echo "  чи нема повідомлення від Telegram про блокування чи заморозку (Frozen)."
+  echo "  Якщо акаунт працює — запусти майстер ще раз тією ж командою: він попросить увійти заново (QR-код)."
+  exit 1
+}
 echo "  Перевіряю акаунт у @SpamBot (до 30 секунд)..."
 rc=0; out=$(venv/bin/python wizard_check.py spam 2>/dev/null) || rc=$?
+lost $rc
 if [ $rc = 0 ]; then ok "@SpamBot: обмежень на акаунті нема"
 elif [ $rc = 1 ]; then
   say "⚠️ Telegram обмежив цей акаунт (відповідь @SpamBot):"
@@ -313,6 +324,7 @@ if ! filled OWNER_ID; then
   while ! filled OWNER_ID; do
     pause "Коли написав — натисни Enter..."
     rc=0; out=$(venv/bin/python wizard_check.py find_owner 2>/dev/null) || rc=$?   # stderr (попередження Telethon) не в id
+    lost $rc
     id=${out%%$'\t'*}
     [ $rc = 0 ] && ! [[ $id =~ ^[0-9]{5,15}$ ]] && rc=3
     if [ $rc = 0 ]; then
@@ -320,7 +332,7 @@ if ! filled OWNER_ID; then
       read -r -p "  Це ти: $who? (так/ні) " yn </dev/tty; yn=${yn//[[:space:]]/}
       if [[ $yn =~ $YES_RX ]]; then setenv OWNER_ID "$id"; ok "сповіщення йтимуть тобі: $who"
       else echo "  Тоді напиши «старт» саме зі СВОГО особистого акаунта і натисни Enter."; fi
-    elif [ $rc = 3 ]; then echo "  Немає зв'язку з Telegram — спробуємо ще раз."
+    elif [ $rc = 3 ]; then echo "  Немає зв'язку з Telegram — спробуємо ще раз."; echo "$out"
     else
       echo "  Не бачу «старт». Напиши в Telegram (не сюди) акаунту $USERNAME — зі свого особистого акаунта."
       if ! in_cron "$DIR"; then
@@ -332,6 +344,7 @@ if ! filled OWNER_ID; then
   done
 fi
 rc=0; venv/bin/python wizard_check.py owner >/dev/null 2>&1 || rc=$?   # повторний запуск: уже писав — не просимо знову
+lost $rc
 [ $rc = 0 ] || {
   echo "  У Telegram (не в цьому вікні!) зі свого ОСОБИСТОГО акаунта напиши акаунту розсилки"
   echo "  $USERNAME будь-яке слово, наприклад «старт»: https://t.me/${USERNAME#@}"
@@ -339,6 +352,7 @@ rc=0; venv/bin/python wizard_check.py owner >/dev/null 2>&1 || rc=$?   # пов�
 while [ $rc != 0 ]; do
   pause "Коли написав — натисни Enter..."
   rc=0; venv/bin/python wizard_check.py owner || rc=$?
+  lost $rc
   [ $rc = 0 ] && { ok "бачу твоє повідомлення"; break; }
   [ $rc = 3 ] && { echo "  Не вдалось перевірити (зв'язок із Telegram). Спробуй ще раз через хвилину."; continue; }
   if [ $rc = 2 ]; then
@@ -367,12 +381,13 @@ SAVED="«Збережені» (рос.: «Избранное», Saved Messages)"
 first=1
 while :; do
   rc=0; out=$(venv/bin/python wizard_check.py saved 2>&1) || rc=$?
+  lost $rc
   if [ $rc = 0 ]; then
     echo "  Ось що розсилка надсилатиме (два найновіші повідомлення в $SAVED):"; echo "$out"
     read -r -p "  Це твої оголошення? (так/ні) " yn </dev/tty; yn=${yn//[[:space:]]/}
     [[ $yn =~ $YES_RX ]] && break
     echo "  Тоді надішли собі в $SAVED правильні тексти: спочатку B, потім A."
-  elif [ $rc = 3 ]; then echo "  Немає зв'язку з Telegram — спробуємо ще раз."
+  elif [ $rc = 3 ]; then echo "  Немає зв'язку з Telegram — спробуємо ще раз."; echo "$out" | tail -1
   elif [ $first = 1 ]; then
     echo "  З телефону відкрий в акаунті розсилки чат $SAVED і надішли собі"
     echo "  СПОЧАТКУ текст B, ПОТІМ текст A — двома окремими повідомленнями."
@@ -392,7 +407,9 @@ fi
 
 # Повідомлення учню в особисті. Дійшло — значить і тривоги, і ліди дійдуть.
 tell() {
-  if venv/bin/python wizard_check.py "$1" >/dev/null 2>&1; then
+  local rc=0; venv/bin/python wizard_check.py "$1" >/dev/null 2>&1 || rc=$?
+  lost $rc
+  if [ $rc = 0 ]; then
     ok "повідомлення тобі в Telegram надіслано — сповіщення працюють"
   else
     echo "  Повідомлення в Telegram не надіслалось (інтернет?). Розсилка від цього не зупиняється;"

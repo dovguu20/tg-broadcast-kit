@@ -1,11 +1,13 @@
 """Перевірки для майстра setup.sh. Режими: saved | owner | find_owner | spam | joining | running | done.
 find_owner: 0 і «id\tім'я» — хто щойно написав «старт», 1 — ще ніхто. spam: 0 чисто, 1 обмеження, 4 не відповів.
 owner: 0 = власник уже писав акаунту, 1 = ще ні, 2 = OWNER_ID це сам акаунт розсилки.
+Будь-який режим: 5 — Telegram завершив вхід на сервері (акаунт «вилетів»), 3 — інша помилка (мережа тощо).
 joining / running / done — повідомлення учню в особисті (заодно перевірка, що сповіщення доходять)."""
 import os
 import sys
 import time
 import asyncio
+from telethon.errors import AuthKeyDuplicatedError, UnauthorizedError
 from telethon.tl.types import User
 import common as k
 
@@ -49,6 +51,9 @@ async def main(mode: str) -> int:
     cl, cp = k.client("wiz")
     await cl.connect()
     try:
+        if await cl.get_me() is None:   # лише вихід (401); флуд чи заморозка — не «вилетів»
+            print("  (Telegram завершив вхід на сервері)")
+            return 5
         if mode == "saved":
             msgs = await cl.get_messages("me", limit=2)
             for label, m in zip("AB", msgs):
@@ -89,6 +94,9 @@ async def main(mode: str) -> int:
             await k.alert(cl, MESSAGES[mode]())
             return 0
         raise SystemExit(f"невідомий режим {mode}")
+    except (UnauthorizedError, AuthKeyDuplicatedError) as err:  # вхід скасовано: «нема зв'язку» тут неправда
+        print(f"  (Telegram завершив вхід на сервері: {type(err).__name__})")
+        return 5
     finally:
         await cl.disconnect()
         k.cleanup(cp)
@@ -99,6 +107,6 @@ if __name__ == "__main__":
         sys.exit(asyncio.run(main(sys.argv[1])))
     except SystemExit:
         raise
-    except Exception as err:  # мережа / сесія — це не «ти ще не написав»
+    except Exception as err:  # мережа — це не «ти ще не написав»
         print(f"  (перевірка не вдалась: {type(err).__name__})")
         sys.exit(3)

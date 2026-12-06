@@ -717,6 +717,16 @@ def test_owner_tools() -> None:
         cl.dialogs = [Dialog(user(5, "Лід"), Msg("привіт"))]
         with contextlib.redirect_stdout(io.StringIO()):
             check("нема «старт» — 1", asyncio.run(wizard_check.main("find_owner")) == 1)
+        # Кейс учня 06.12: Telegram скасував вхід, а майстер нескінченно писав «Немає зв'язку з Telegram».
+        from telethon.errors import AuthKeyUnregisteredError
+        async def dead(*a, **kw): raise AuthKeyUnregisteredError(request=None)
+        cl.get_messages = dead
+        with contextlib.redirect_stdout(io.StringIO()):
+            check("сесію скасовано посеред перевірки — 5, не «нема зв'язку» (3)", asyncio.run(wizard_check.main("saved")) == 5)
+        cl.get_me = lambda: asyncio.sleep(0, None)   # так Telethon get_me() відповідає на скасований вхід
+        with contextlib.redirect_stdout(io.StringIO()):
+            check("сесія вже не увійдена — 5", asyncio.run(wizard_check.main("owner")) == 5)
+        del cl.get_messages, cl.get_me
 
         with tempfile.TemporaryDirectory() as root:
             # сирий/153: «аналіз» по ВСІХ акаунтах сервера; акаунт 1 розсилає, акаунт 2 ще вступає
