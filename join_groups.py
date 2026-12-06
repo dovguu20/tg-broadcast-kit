@@ -15,6 +15,16 @@ DONE = os.path.join(k.BASE_DIR, "joined_done.txt")
 
 
 async def main():
+    global LIMIT
+    if k.broadcast_started():
+        # Групи, додані командою «додати», коли розсилка вже йде: розсилка і вступ ділять session.lock, тому вступаємо
+        # лише стільки, щоб закінчити за 5 хв до наступного прогону (вступ — до 100 с на групу) і не зʼїсти його слот.
+        m = k.minutes_to_post()
+        if m is not None:
+            LIMIT = min(LIMIT, max(0, (m - 5) * 60 // 100))
+        if LIMIT == 0:
+            print("до наступної розсилки замало часу — вступ у нові групи наступної години")
+            return
     if k.broadcast_running():
         print("іде прогін розсилки — вступ у групи зараз не запускаємо, спробуй за годину")
         return

@@ -5,7 +5,13 @@
 cd "$(dirname "$(readlink -f "$0")")"
 umask 077
 exec 9>session.lock
-flock -n 9 || exit 0   # з акаунтом зараз працює майстер чи інша задача — наступної години
+if grep -q "ФІНІШ |" cron.log 2>/dev/null; then
+  # вступ у групи, додані командою «додати»: розсилка вже йде і може тримати замок до 100 хв —
+  # чекаємо її кінця (join_groups.py сам вкладеться до наступного прогону), а не пропускаємо годину
+  flock -w 3300 9 || exit 0
+else
+  flock -n 9 || exit 0   # з акаунтом зараз працює майстер чи інша задача — наступної години
+fi
 # Telegram зупинив вступ: час зміни join.stop = коли пробувати знову (FloodWait — скільки просить Telegram,
 # PeerFlood — добу). Раніше завжди була доба, навіть на FloodWait у кілька хвилин.
 if [ -f join.stop ] && [ "$(stat -c %Y join.stop)" -gt "$(date +%s)" ]; then exit 0; fi

@@ -28,8 +28,8 @@ def wait_text(seconds: float) -> str:
     return "приблизно через добу" if h >= 20 else f"приблизно через {h} год"
 
 
-def next_post(cron: str | None = None, now: datetime | None = None, base: str | None = None) -> str:
-    """Скільки до першого прогону розсилки цієї папки — за її рядком у crontab (install.sh --cron)."""
+def minutes_to_post(cron: str | None = None, now: datetime | None = None, base: str | None = None, start: int = 0):
+    """Хвилин до наступного прогону розсилки цієї папки — за її рядком у crontab (install.sh --cron); None — рядка нема."""
     try:
         if cron is None:
             cron = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=10).stdout
@@ -37,14 +37,22 @@ def next_post(cron: str | None = None, now: datetime | None = None, base: str | 
         minute, hour = line.split()[:2]
         even = int(hour.split("-")[0]) % 2 if hour[0].isdigit() else 0   # «0 */2» або «40 1-23/2»
         now = (now or datetime.now()).replace(second=0, microsecond=0)
-        for add in range(3, 125):   # слот за 1–2 хв може зайняти сам join_step (session.lock) — не обіцяємо його
+        for add in range(start, 125):
             t = now + timedelta(minutes=add)
             if t.minute == int(minute) and t.hour % 2 == even:
-                h, m = divmod(add, 60)
-                return f"приблизно через {h} год {m} хв" if h else f"приблизно через {m} хв"
+                return add
     except Exception:
         pass
-    return "протягом 2 годин"
+    return None
+
+
+def next_post(cron: str | None = None, now: datetime | None = None, base: str | None = None) -> str:
+    """Скільки до першого прогону розсилки цієї папки — текстом для учня."""
+    add = minutes_to_post(cron, now, base, start=3)   # слот за 1–2 хв може зайняти сам join_step (session.lock) — не обіцяємо його
+    if add is None:
+        return "протягом 2 годин"
+    h, m = divmod(add, 60)
+    return f"приблизно через {h} год {m} хв" if h else f"приблизно через {m} хв"
 
 
 # @SpamBot відповідає мовою акаунта — маркери «все чисто» для всіх мов, що бачили.
@@ -167,18 +175,20 @@ HELP = ("Команди (пиши будь-якому акаунту розси�
 # ponytail: стеля — прогін іде по групах з паузою до 40 с, 150 груп ≈ 100 хв < timeout 7000 с у crontab.example
 # і < 2 год між прогонами. Більше груп — ділити список на кілька прогонів.
 MAX_GROUPS = 150
+CRON_LOCK = "/tmp/.tg-broadcast-cron.lock"   # той самий замок, що в setup.sh / install.sh / join_step.sh
 
 
 def parse_tags(text: str) -> tuple:
-    """Теги груп з повідомлення власника: @name, t.me/name або просто name — через пробіл, кому, у стовпчик.
-    -> (["@name", ...] без повторів, [що не підійшло])"""
+    """Теги груп з повідомлення власника: @name або посилання t.me/name — через пробіл, кому, у стовпчик.
+    Голе слово без @ — не тег: інакше «ок», «thanks» у відповідь стали б групами на всіх акаунтах.
+    -> (["@name", ...] без повторів, [що схоже на тег, але не підійшло])"""
     tags, bad, seen = [], [], set()
     for tok in re.split(r"[\s,;]+", text):
         tok = tok.strip().rstrip(".")
-        if not tok:
-            continue
         m = re.fullmatch(r"(?:https?://)?(?:www\.)?(?:t|telegram)\.me/([^/?#]+)(?:/\d+)?/?(?:\?.*)?", tok, re.I)
-        name = m.group(1) if m else tok.removeprefix("@")
+        if not m and not tok.startswith("@"):
+            continue
+        name = m.group(1) if m else tok[1:]
         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,31}", name):   # приватні t.me/+… і joinchat сюди не проходять
             bad.append(tok)
         elif name.lower() not in seen:
@@ -187,63 +197,79 @@ def parse_tags(text: str) -> tuple:
     return tags, bad
 
 
-def _schedule_join(dirs: list) -> None:
-    """Вступ у нові групи — той самий join_step.sh щогодини, що й при установці (setup.sh, крок 6/6).
-    Коли список пройдено, join_step.sh сам прибирає цей рядок."""
-    import fcntl
-    with open("/tmp/.tg-broadcast-cron.lock", "a") as lock:   # той самий замок, що в setup.sh / install.sh
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        got = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=10)
-        if got.returncode != 0:   # не прочитали розклад — не пишемо, інакше стерли б його
-            raise RuntimeError("не вдалось прочитати crontab: " + got.stderr.strip())
-        add = []
-        for d in dirs:
-            if f"{d}/join_step.sh # tg-join-temp" in got.stdout:
-                continue
-            m = re.fullmatch(r"broadcast-(\d+)", os.path.basename(d))
-            n = int(m.group(1)) if m else 1
-            add.append(f"{(7 + (n - 1) * 20) % 60} * * * * bash {d}/join_step.sh # tg-join-temp")
-        if add:
-            subprocess.run(["crontab", "-"], input=got.stdout.rstrip("\n") + "\n" + "\n".join(add) + "\n",
-                           text=True, check=True, timeout=10)
+def _crontab() -> str:
+    got = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=10)
+    if got.returncode != 0:   # не прочитали розклад — нічого не пишемо, інакше стерли б його
+        raise RuntimeError("не вдалось прочитати crontab: " + got.stderr.strip())
+    return got.stdout
+
+
+def _targets(d: str) -> list:
+    return [t.strip() for t in (dotenv_values(os.path.join(d, ".env")).get("TELEGRAM_TARGET_GROUPS") or "").split(",") if t.strip()]
+
+
+def _schedule_join(dirs: list, cron: str) -> None:
+    """Вступ — той самий join_step.sh щогодини, що й при установці (setup.sh, крок 6/6), для кожної папки,
+    де в списку є групи, яких нема в joined_done.txt. За станом, а не за «що щойно додали»: якщо минулого разу
+    crontab не записався, наступне «додати» поставить вступ і для вже доданих груп. Викликати під CRON_LOCK."""
+    add = []
+    for d in dirs:
+        done = set(_read(os.path.join(d, "joined_done.txt")).split())
+        if f"{d}/join_step.sh # tg-join-temp" in cron or all(t.lower() in done for t in _targets(d)):
+            continue
+        m = re.fullmatch(r"broadcast-(\d+)", os.path.basename(d))
+        n = int(m.group(1)) if m else 1
+        add.append(f"{(7 + (n - 1) * 20) % 60} * * * * bash {d}/join_step.sh # tg-join-temp")
+    if add:
+        subprocess.run(["crontab", "-"], input=cron.rstrip("\n") + "\n" + "\n".join(add) + "\n",
+                       text=True, check=True, timeout=10)
 
 
 def add_groups(tags: list) -> str:
-    """Дописати групи в TELEGRAM_TARGET_GROUPS усіх акаунтів сервера і поставити вступ у них. -> відповідь власнику."""
-    dirs, added, had, full, changed = account_dirs(), [], [], [], []
-    for d in dirs:
-        path = os.path.join(d, ".env")
-        cur = [t.strip() for t in (dotenv_values(path).get("TELEGRAM_TARGET_GROUPS") or "").split(",") if t.strip()]
-        have = {t.lower().removeprefix("@") for t in cur}
-        fresh = [t for t in tags if t.lower().removeprefix("@") not in have]
-        room = max(0, MAX_GROUPS - len(cur))
-        had += [t for t in tags if t not in fresh and t not in had]
-        if len(fresh) > room:
-            full.append(f"{label(d)}: не влізло {len(fresh) - room}")
-            fresh = fresh[:room]
-        if not fresh:
-            continue
-        lines = open(path, encoding="utf-8").read().splitlines()
-        line = "TELEGRAM_TARGET_GROUPS=" + ",".join(cur + fresh)
-        i = next((i for i, l in enumerate(lines) if l.startswith("TELEGRAM_TARGET_GROUPS=")), None)
-        if i is None:
-            lines.append(line)
-        else:
-            lines[i] = line
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines) + "\n")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
-        changed.append(d)
-        added += [t for t in fresh if t not in added]
-    if changed:
-        _schedule_join(changed)
+    """Дописати групи в TELEGRAM_TARGET_GROUPS усіх ГОТОВИХ акаунтів сервера (є в crontab) і поставити вступ у них.
+    Недоведений майстром акаунт не чіпаємо: рядок вступу в кроні майстер прийняв би за «акаунт готовий». -> відповідь власнику."""
+    import fcntl
+    import tempfile
+    with open(CRON_LOCK, "a") as lock:   # і .env, і crontab: два акаунти одночасно «додати» не перетруть одне одного
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cron = _crontab()
+        dirs = [d for d in account_dirs() if f"{d}/" in cron]
+        added, had, full, changed = [], [], [], []
+        for d in dirs:
+            path = os.path.join(d, ".env")
+            cur = _targets(d)
+            have = {t.lower().removeprefix("@") for t in cur}
+            fresh = [t for t in tags if t.lower().removeprefix("@") not in have]
+            room = max(0, MAX_GROUPS - len(cur))
+            had += [t for t in tags if t not in fresh and t not in had]
+            if len(fresh) > room:
+                full.append(f"{label(d)}: не влізло {len(fresh) - room}")
+                fresh = fresh[:room]
+            if not fresh:
+                continue
+            lines = open(path, encoding="utf-8").read().splitlines()
+            line = "TELEGRAM_TARGET_GROUPS=" + ",".join(cur + fresh)
+            i = next((i for i, l in enumerate(lines) if l.startswith("TELEGRAM_TARGET_GROUPS=")), None)
+            if i is None:
+                lines.append(line)
+            else:
+                lines[i] = line
+            fd, tmp = tempfile.mkstemp(dir=d, prefix=".env.")   # 0600 одразу
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+            changed.append(d)
+            added += [t for t in fresh if t not in added]
+        _schedule_join(dirs, cron)
     out = []
     if added:
         out.append(f"✅ Додано {len(added)} груп на акаунти ({len(changed)} з {len(dirs)}): " + ", ".join(added))
-        out.append(f"Акаунти самі вступлять у нові групи — по 20 щогодини, ~{-(-len(added) // 20)} год. "
+        out.append("Акаунти самі вступлять у нові групи — між розсилками, до 20 на годину. "
                    "Після вступу пост піде і туди. Як іде — напиши «групи».")
+    elif not dirs:
+        out.append("Нема жодного акаунта, доведеного майстром до кінця, — групи нікуди додати.")
     else:
         out.append("Нових груп не додано.")
     if had:

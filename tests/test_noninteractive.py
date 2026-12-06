@@ -808,54 +808,85 @@ def test_owner_tools() -> None:
 
 
 def test_add_groups() -> None:
-    """Команда власника «додати» (сирий/267): теги одним повідомленням → у .env УСІХ акаунтів і вступ у них."""
+    """Команда власника «додати» (сирий/267): теги одним повідомленням → у .env УСІХ готових акаунтів і вступ у них."""
     import common
+    import join_groups
     import lead_reply
+    from datetime import datetime
     real = common.BASE_DIR, lead_reply.ADDING, os.environ["PATH"]
     with tempfile.TemporaryDirectory() as root:
-        dirs = [os.path.join(root, "broadcast"), os.path.join(root, "broadcast-2")]
+        dirs = [os.path.join(root, n) for n in ("broadcast", "broadcast-2", "broadcast-3")]
         for d in dirs:
             os.mkdir(d)
             Path(d, ".env").write_text("OWNER_ID=1\nTELEGRAM_TARGET_GROUPS=@Old_one,@old_two\nBRAND=x\n", encoding="utf-8")
-        store = Path(root, "cron.txt")
-        store.write_text(f"0 */2 * * * cd {dirs[0]} && x broadcast.py # tg-broadcast-kit\n", encoding="utf-8")
+            Path(d, "joined_done.txt").write_text("@old_one\n@old_two\n", encoding="utf-8")
+        store = Path(root, "cron.txt")   # акаунт 3 майстер ще не довів: у кроні його нема
+        store.write_text(f"0 */2 * * * cd {dirs[0]} && flock -n {dirs[0]}/session.lock x broadcast.py # tg-broadcast-kit\n"
+                         f"40 0-23/2 * * * cd {dirs[1]} && flock -n {dirs[1]}/session.lock x broadcast.py # tg-broadcast-kit\n", encoding="utf-8")
         bin_ = Path(root, "bin"); bin_.mkdir()
         (bin_ / "crontab").write_text(f'#!/bin/bash\nif [ "$1" = -l ]; then cat {store}; else cat > {store}; fi\n', encoding="utf-8")
         os.chmod(bin_ / "crontab", 0o755)
         os.environ["PATH"] = f"{bin_}:{real[2]}"
         common.BASE_DIR, lead_reply.ADDING = dirs[0], os.path.join(dirs[0], "adding")
+        env = lambda d: common.dotenv_values(os.path.join(d, ".env"))["TELEGRAM_TARGET_GROUPS"]
         try:
-            tags, bad = common.parse_tags("@new_group\nhttps://t.me/Second_Group/15, t.me/+AbCdEf old_one @new_group xx")
-            check("теги: @, посилання, без @; приватне і коротке — ні; без повторів",
-                  tags == ["@new_group", "@Second_Group", "@old_one"] and bad == ["t.me/+AbCdEf", "xx"], (tags, bad))
-            check("«додати» без тегів — чекає теги", "Чекаю теги" in lead_reply.reply_to("Додати") and os.path.exists(lead_reply.ADDING))
-            check("«аналіз» під час очікування — звичайна команда", lead_reply.reply_to("групи") is not None and os.path.exists(lead_reply.ADDING))
-            check("сміття замість тегів — просить ще раз", "Не бачу тегів" in lead_reply.reply_to("привіт"))
-            out = lead_reply.reply_to("@new_group\n@Second_Group\n@OLD_ONE\nt.me/+secret")
-            envs = [common.dotenv_values(os.path.join(d, ".env"))["TELEGRAM_TARGET_GROUPS"] for d in dirs]
+            tags, bad = common.parse_tags("@new_group\nhttps://t.me/Second_Group/15, t.me/+AbCdEf okay @new_group @xx")
+            check("теги: @ і посилання; голе слово, приватне і коротке — ні; без повторів",
+                  tags == ["@new_group", "@Second_Group"] and bad == ["t.me/+AbCdEf", "@xx"], (tags, bad))
+            check("«додати групи» без тегів — теж чекає теги", "Не бачу тегів" in lead_reply.reply_to("Додати групи")
+                  and os.path.exists(lead_reply.ADDING))
+            check("«групи» під час очікування — звичайна команда", "📊" in lead_reply.reply_to("групи") and os.path.exists(lead_reply.ADDING))
+            check("«ок» під час очікування — не група", "Не бачу тегів" in lead_reply.reply_to("okay thanks") and env(dirs[0]) == "@Old_one,@old_two")
+            out = lead_reply.reply_to("@new_group\n@Second_Group\n@OLD_ONE\n@stop_group\nt.me/+secret")
             cron = store.read_text(encoding="utf-8")
-            check("додано на обидва акаунти, старі на місці", all(e == "@Old_one,@old_two,@new_group,@Second_Group" for e in envs), envs)
+            check("додано на обидва готові акаунти, старі на місці; недоведений не чіпаємо",
+                  env(dirs[0]) == env(dirs[1]) == "@Old_one,@old_two,@new_group,@Second_Group,@stop_group"
+                  and env(dirs[2]) == "@Old_one,@old_two" and dirs[2] not in cron, (env(dirs[0]), cron))
             check("відповідь: що додано, що вже було, що не підійшло",
-                  "Додано 2" in out and "Вже були в списку: @OLD_ONE" in out and "t.me/+secret" in out, out)
-            check("вступ поставлено кожному акаунту у свою хвилину, розклад цілий",
+                  "Додано 3" in out and "(2 з 2)" in out and "Вже були в списку: @OLD_ONE" in out and "t.me/+secret" in out, out)
+            check("вступ поставлено кожному готовому акаунту у свою хвилину, розклад цілий",
                   f"7 * * * * bash {dirs[0]}/join_step.sh # tg-join-temp" in cron
-                  and f"27 * * * * bash {dirs[1]}/join_step.sh # tg-join-temp" in cron and "broadcast.py # tg-broadcast-kit" in cron, cron)
-            check("після додавання більше не чекає; .env лише для root",
+                  and f"27 * * * * bash {dirs[1]}/join_step.sh # tg-join-temp" in cron and cron.count("broadcast.py") == 2, cron)
+            check("після додавання більше не чекає; .env лише для root, без тимчасових файлів",
                   not os.path.exists(lead_reply.ADDING) and lead_reply.reply_to("@another_group") is None
-                  and stat.S_IMODE(os.stat(os.path.join(dirs[1], ".env")).st_mode) == 0o600)
+                  and stat.S_IMODE(os.stat(os.path.join(dirs[1], ".env")).st_mode) == 0o600
+                  and sorted(os.listdir(dirs[1])) == [".env", "joined_done.txt"])
+            lead_reply.reply_to("додати")
+            out = lead_reply.reply_to("@stop")
+            check("«@stop» у відповідь на «додати» — група, а не «пауза»",
+                  "Додано 1" in out and env(dirs[0]).endswith(",@stop") and not os.path.exists(os.path.join(dirs[0], "paused")), out)
             check("повтор — нічого не додає і не дублює вступ",
-                  "Нових груп не додано" in lead_reply.reply_to("додати @new_group") and store.read_text(encoding="utf-8") == cron)
+                  "Нових груп не додано" in lead_reply.reply_to("додати @new_group") and store.read_text(encoding="utf-8").count("join_step") == 2)
+            # минулого разу crontab не записався: наступне «додати» ставить вступ за станом (групи без joined_done)
+            store.write_text("\n".join(l for l in store.read_text(encoding="utf-8").splitlines() if "join_step" not in l) + "\n", encoding="utf-8")
+            lead_reply.reply_to("додати @new_group")
+            check("вступ ставиться за станом списку, не лише для щойно доданих", store.read_text(encoding="utf-8").count("join_step") == 2)
             many = " ".join(f"@group_{i:03d}" for i in range(200))
             out = lead_reply.reply_to("додати " + many)
-            n = len(common.dotenv_values(os.path.join(dirs[0], ".env"))["TELEGRAM_TARGET_GROUPS"].split(","))
-            check("стеля 150 груп на акаунт", n == common.MAX_GROUPS and "не влізло" in out, (n, out))
+            check("стеля 150 груп на акаунт", len(env(dirs[0]).split(",")) == common.MAX_GROUPS and "не влізло" in out, out)
+            saved = store.read_text(encoding="utf-8")
             (bin_ / "crontab").write_text("#!/bin/bash\necho 'cron down' >&2; exit 1\n", encoding="utf-8")
             try:
-                common._schedule_join(dirs)
+                common.add_groups(["@zzz_group"])
                 failed = False
             except RuntimeError:
                 failed = True
-            check("crontab не прочитався — розклад не перезаписуємо", failed and store.read_text(encoding="utf-8") != "")
+            check("crontab не прочитався — ні .env, ні розклад не чіпаємо", failed and "zzz" not in env(dirs[0]) and store.read_text(encoding="utf-8") == saved)
+            # вступ, коли розсилка вже йде: лише стільки груп, щоб закінчити за 5 хв до наступного прогону
+            at = datetime(2026, 12, 6, 1, 7)
+            check("хвилин до прогону: акаунт 1 о :00 парних", common.minutes_to_post(saved, at, dirs[0]) == 53
+                  and common.minutes_to_post(saved, datetime(2026, 12, 6, 1, 59), dirs[1]) == 41)
+            Path(dirs[0], "cron.log").write_text("2026-12-06 00:41 ... ФІНІШ | варіант: A | надіслано: 80 | усього: 81\n", encoding="utf-8")
+            real_mtp, real_limit = common.minutes_to_post, join_groups.LIMIT
+            try:
+                common.minutes_to_post = lambda *a, **kw: 4
+                import contextlib, io
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    asyncio.run(join_groups.main())
+                check("до прогону 4 хв — вступ не починає (не займає замок розсилки)", "замало часу" in buf.getvalue(), buf.getvalue())
+            finally:
+                common.minutes_to_post, join_groups.LIMIT = real_mtp, real_limit
         finally:
             common.BASE_DIR, lead_reply.ADDING, os.environ["PATH"] = real
 

@@ -67,6 +67,8 @@ def reply_to(text: str):
         open(ADDING, "w").close()
         return ("Чекаю теги груп. Кинь їх одним повідомленням — у стовпчик, через кому чи пробіл, "
                 "можна посиланнями t.me/…\nПриклад:\n@group_one\n@group_two\n\nПередумав — напиши «скасувати».")
+    if waiting and k.parse_tags(text)[0]:   # теги раніше за команди: «@stop» у списку груп — не «пауза»
+        return add_reply(text)
     cmd = COMMANDS.get("".join(ch for ch in text.lower() if ch.isalpha()))
     if cmd:
         return run_command(cmd)
@@ -81,7 +83,8 @@ def reply_to(text: str):
 def add_reply(text: str) -> str:
     tags, bad = k.parse_tags(text)
     if not tags:
-        return ("Не бачу тегів груп. Потрібні публічні групи: @назва або посилання t.me/назва. "
+        open(ADDING, "w").close()   # «додати групи» без тегів — теж чекаємо теги наступним повідомленням
+        return ("Не бачу тегів груп. Потрібні публічні групи: @назва (з @) або посилання t.me/назва. "
                 "Надішли ще раз або напиши «скасувати».")
     try:
         os.remove(ADDING)
