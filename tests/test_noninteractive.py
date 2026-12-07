@@ -891,6 +891,82 @@ def test_add_groups() -> None:
             common.BASE_DIR, lead_reply.ADDING, os.environ["PATH"] = real
 
 
+def test_lost_account() -> None:
+    """Акаунт вилетів (Telegram завершив вхід, get_me() = None): вступ не падає трейсбеком щогодини,
+    а учню пише сусідній живий акаунт, раз на добу (сирий/309 курсу: акаунт 1 мовчав понад добу)."""
+    import contextlib, fcntl, io
+    import common
+    import join_groups
+    sent, dead = [], set()
+
+    class Me:
+        id = 777
+
+    class TG:
+        def __init__(self, session, *a, **kw):
+            self.session = str(session)
+        async def connect(self): pass
+        async def disconnect(self): pass
+        async def get_me(self):
+            return None if os.path.dirname(self.session) in dead else Me()
+        async def send_message(self, to, text):
+            sent.append((os.path.dirname(self.session), to, text))
+        async def get_dialogs(self): pass
+
+    real = (common.BASE_DIR, common.OWNER, common.TOKEN, common.CHAT, common.TelegramClient,
+            common.client, common.cleanup, common.BRAND)
+    with tempfile.TemporaryDirectory() as root:
+        dirs = [os.path.join(root, n) for n in ("broadcast", "broadcast-2", "broadcast-3")]
+        for d in dirs:
+            os.mkdir(d)
+            write_env(Path(d), BRAND="@" + os.path.basename(d))
+            Path(d, "sender.session").write_text("x")
+        dead.add(dirs[0])
+        common.BASE_DIR, common.OWNER, common.TOKEN, common.CHAT = dirs[0], int(OWNER), "", ""
+        common.BRAND, common.TelegramClient = "@noir", TG
+        common.client = lambda *a, **kw: (TG(os.path.join(dirs[0], "sender")), None)
+        common.cleanup = lambda cp: None
+
+        def run() -> str:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                asyncio.run(join_groups.main())
+            return buf.getvalue()
+
+        try:
+            busy = open(os.path.join(dirs[1], "session.lock"), "a")
+            fcntl.flock(busy, fcntl.LOCK_EX | fcntl.LOCK_NB)   # акаунт 2 саме розсилає
+            out = run()
+            check("вилетів: без трейсбека, пише сусід з вільним замком (3), зайнятого (2) не чіпає",
+                  "АКАУНТ ВИЛЕТІВ" in out and len(sent) == 1 and sent[0][0] == dirs[2] and sent[0][1] == int(OWNER), (out, sent))
+            check("текст: який акаунт, що робити, номер у меню майстра",
+                  "Акаунт 1 (@noir) вилетів" in sent[0][2] and "«перевірити», потім номер 1" in sent[0][2] and "QR" in sent[0][2], sent[0][2])
+            run()
+            check("наступної години — не дублює (раз на добу)", len(sent) == 1)
+            busy.close()
+            os.remove(os.path.join(dirs[0], "lost_state.txt"))
+            dead.update(dirs[1:])
+            out = run()
+            check("живих сусідів нема — не вдає, що надіслав; наступна година спробує знову",
+                  len(sent) == 1 and not os.path.exists(os.path.join(dirs[0], "lost_state.txt")) and "не надіслана" in out, out)
+            dead.difference_update(dirs[1:])
+            common.TOKEN, common.CHAT = "bad-token", "1"   # бот впав — пише сусід, без трейсбека
+            real_open = common.urllib.request.urlopen
+            common.urllib.request.urlopen = lambda *a, **kw: (_ for _ in ()).throw(OSError("HTTP 401"))
+            try:
+                out = run()
+            finally:
+                common.urllib.request.urlopen = real_open
+            check("бот не надіслав — пише сусід", len(sent) == 2 and "бот не надіслав" in out, (out, sent))
+            dead.clear()
+            common.BASE_DIR = dirs[1]
+            check("номер у тексті — з меню майстра", "номер 2" in common.lost_text("розсилка"))
+        finally:
+            (common.BASE_DIR, common.OWNER, common.TOKEN, common.CHAT, common.TelegramClient,
+             common.client, common.cleanup, common.BRAND) = real
+    print("ok lost account")
+
+
 def main() -> None:
     test_decisions()
     test_owner_tools()
@@ -899,6 +975,7 @@ def main() -> None:
     test_join_pause()
     test_owner_messages()
     test_add_groups()
+    test_lost_account()
     test_unsupported_delivery()
     with tempfile.TemporaryDirectory(prefix="kit-noninteractive-") as raw:
         tmp = Path(raw)

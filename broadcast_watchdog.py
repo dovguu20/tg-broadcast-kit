@@ -65,6 +65,9 @@ async def main():
     cl, cp = k.client("wd")
     await cl.connect()
     try:
+        if await cl.get_me() is None:   # вилетів: з нього не написати — пише сусідній акаунт (свій дедуп)
+            await k.alert_lost("розсилка")
+            return
         await k.alert(cl, text)
         open(STATE, "w").write(sig)  # лише після успішної відправки
     finally:

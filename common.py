@@ -1,5 +1,6 @@
 """Спільне для допоміжних скриптів комплекту: конфіг з .env, перевірка «іде прогін»,
 клієнт на копії сесії, тривога власнику. broadcast.py цього файла не використовує."""
+import fcntl
 import os
 import re
 import shutil
@@ -385,6 +386,79 @@ async def alert(cl, text: str) -> None:
         print("ТРИВОГА не надіслана (OWNER_ID порожній):", text)
         return
     print("тривогу надіслано власнику")
+
+
+def lost_text(what: str) -> str:
+    """Учню: акаунт вилетів (Telegram завершив вхід) і як повернути. Номер — як у меню майстра (setup.sh pick_menu)."""
+    dirs = account_dirs()
+    n = dirs.index(BASE_DIR) + 1 if BASE_DIR in dirs else 1
+    return (f"⛔️ {label()} вилетів: Telegram завершив його вхід на сервері, тому {what} стоїть.\n"
+            "1) Відкрий цей акаунт на телефоні: чи він працює, чи нема повідомлення від Telegram "
+            "про блокування чи заморозку (Frozen).\n"
+            f"2) Якщо працює — зайди на сервер, встав команду установки, напиши «перевірити», потім номер {n} і увійди заново "
+            "(QR-код). Пройдене не загубиться.\nНе виходить — напиши Максу.")
+
+
+async def _via_neighbor(text: str) -> bool:
+    """З мертвого входу не написати — пишемо власнику з іншого акаунта цього сервера.
+    Лише коли його session.lock вільний: друга сесія на тому ж ключі порвала б його розсилку."""
+    for d in account_dirs():
+        if d == BASE_DIR:
+            continue
+        cfg = dotenv_values(os.path.join(d, ".env"))
+        api_id = (cfg.get("TELEGRAM_API_ID") or "").strip()
+        api_hash = (cfg.get("TELEGRAM_API_HASH") or "").strip()
+        session = os.path.join(d, (cfg.get("TELEGRAM_SESSION_NAME") or "sender").strip())
+        if not (api_id.isdigit() and re.fullmatch(r"[a-fA-F0-9]{32}", api_hash) and os.path.exists(session + ".session")):
+            continue
+        with open(os.path.join(d, "session.lock"), "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                print("через", label(d), "зараз не можна: він розсилає чи вступає")
+                continue
+            cl = None
+            try:
+                cl = TelegramClient(session, int(api_id), api_hash, receive_updates=False)   # битий .session — до наступного
+                await cl.connect()
+                if await cl.get_me() is None:   # сусід теж вилетів
+                    continue
+                await send_owner(cl, text)
+                print("тривогу надіслано власнику через", label(d))
+                return True
+            except Exception as e:
+                print("через", label(d), "не вдалось:", type(e).__name__)
+            finally:
+                if cl:
+                    await cl.disconnect()
+    return False
+
+
+async def alert_lost(what: str) -> bool:
+    """Вхід цього акаунта мертвий (get_me() = None): з нього самого учню не написати, і вступ чи розсилка
+    мовчки падали щогодини (сирий/309 курсу). Пишемо ботом або з сусіднього акаунта, раз на добу.
+    False — не вдалось, наступний запуск спробує знову."""
+    state = os.path.join(BASE_DIR, "lost_state.txt")
+    day = datetime.now().strftime("%Y-%m-%d")
+    if _read(state).strip() == day:
+        print("про вихід акаунта сьогодні вже повідомлено")
+        return True
+    text = lost_text(what)
+    sent = False
+    if TOKEN and CHAT:
+        try:
+            await alert(None, text)
+            sent = True
+        except Exception as e:   # битий токен чи мережа — не трейсбек щогодини, а спроба через сусіда
+            print("бот не надіслав:", type(e).__name__)
+    if not sent:
+        sent = bool(OWNER) and await _via_neighbor(text)
+    if sent:
+        with open(state, "w") as f:   # лише після успішної відправки
+            f.write(day)
+    else:
+        print("ТРИВОГА про вихід акаунта не надіслана (нема живого сусіда чи бота):", text)
+    return sent
 
 
 if __name__ == "__main__":

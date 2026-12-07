@@ -35,6 +35,10 @@ async def main():
     await cl.connect()
     try:
         me = await cl.get_me()
+        if me is None:   # Telegram завершив вхід: раніше тут був трейсбек щогодини і тиша (сирий/309 курсу)
+            print("АКАУНТ ВИЛЕТІВ: Telegram завершив вхід на сервері")
+            await k.alert_lost("вступ у групи")
+            return
         who = getattr(me, "username", None) or me.first_name
         print(f"{who}: у списку {len(TARGETS)}, лишилось {len(todo)}, за цей раз до {LIMIT}")
         joined = already = req = fail = 0
